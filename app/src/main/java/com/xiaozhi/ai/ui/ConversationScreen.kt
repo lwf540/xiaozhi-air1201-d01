@@ -477,10 +477,10 @@ private fun stateSubtitle(state: ConversationState, isConnected: Boolean): Strin
     }
     return when (state) {
         ConversationState.CONNECTING -> "正在建立连接"
-        ConversationState.LISTENING -> "正在为您服务"
+        ConversationState.LISTENING -> "请直接说话"
         ConversationState.PROCESSING -> "正在生成回复"
         ConversationState.SPEAKING -> "正在回复您"
-        ConversationState.IDLE -> "长按头像说话"
+        ConversationState.IDLE -> "点击头像可打断"
     }
 }
 

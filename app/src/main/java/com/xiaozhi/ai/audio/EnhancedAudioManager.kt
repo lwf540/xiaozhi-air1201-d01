@@ -97,11 +97,11 @@ class EnhancedAudioManager(private val context: Context) {
             throw IllegalStateException("设备不支持 16kHz 单声道录音")
         }
 
-        // AIR1201-D01 等老旧 Android 8.0 设备可能不支持 VOICE_COMMUNICATION，
-        // 依次回退到 MIC，避免直接初始化失败。
+        // AIR1201-D01 是平板，没有通话麦克风，VOICE_COMMUNICATION 可能创建成功
+        // 但采集到静音。因此把普通 MIC 放在首位，保证一定能采到声音。
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
         )
         var lastException: Exception? = null
         for (source in sources) {

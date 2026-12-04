@@ -324,8 +324,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 _state.value = ConversationState.IDLE
                 _errorMessage.value = null
 
-                // AIR1201-D01 使用长按说话模式，连接后不自动常驻拾音
-                Log.d(TAG, "已连接，等待长按头像开始说话")
+                // AIR1201-D01 无离线唤醒、且老平板长按手势不可靠，
+                // 连接后直接进入 auto 模式：用户点通话键后直接说话，服务端 VAD 自动断句。
+                startAutoConversation()
             }
 
             is WebSocketEvent.Disconnected -> {
@@ -490,24 +491,21 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
-     * 长按头像按下：空闲时开始聆听；正在回答/思考时先打断。
-     * 供 AIR1201-D01 等无离线唤醒词的设备使用。
+     * 点击/长按头像：仅作为打断按钮使用。
+     * 正常说话由 auto 模式的服务端 VAD 自动断句，无需按住。
      */
     fun onHoldToTalkPressed() {
-        when (_state.value) {
-            ConversationState.IDLE -> startListening()
-            ConversationState.SPEAKING, ConversationState.PROCESSING -> interrupt()
-            else -> Unit
+        // 正在回答/思考时点击头像可打断；其余状态不干预 auto 拾音
+        if (_state.value == ConversationState.SPEAKING || _state.value == ConversationState.PROCESSING) {
+            interrupt()
         }
     }
 
     /**
-     * 长按头像松开：结束本轮聆听并发送给服务端。
+     * 保留方法以兼容界面调用；auto 模式下松手不做任何事。
      */
     fun onHoldToTalkReleased() {
-        if (_state.value == ConversationState.LISTENING) {
-            stopListening()
-        }
+        // no-op
     }
 
     /**
@@ -610,10 +608,12 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // 发送中断消息
         webSocketManager.sendAbort("user_interrupt")
         
-        // 退出自动模式
-        isAutoMode = false
+        // 打断后恢复 auto 监听，用户无需重新点通话键即可继续说话
         _state.value = ConversationState.IDLE
-        Log.d(TAG, "用户打断对话")
+        if (_isConnected.value) {
+            startAutoConversation()
+        }
+        Log.d(TAG, "用户打断对话，已恢复自动监听")
     }
 
     /**
