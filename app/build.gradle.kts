@@ -11,7 +11,8 @@ android {
 
     defaultConfig {
         applicationId = "com.xiaozhi.ai"
-        minSdk = 29
+        // 适配 AIR1201-D01（MT8167 / Android 8.0，API 26）
+        minSdk = 26
         targetSdk = 35
         versionCode = 20000
         versionName = "2.0.0"

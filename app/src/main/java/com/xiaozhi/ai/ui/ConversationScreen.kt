@@ -57,10 +57,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,7 +86,6 @@ import com.xiaozhi.ai.data.Message
 import com.xiaozhi.ai.data.MessageRole
 import com.xiaozhi.ai.viewmodel.ConversationState
 import com.xiaozhi.ai.viewmodel.ConversationViewModel
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -214,7 +211,13 @@ private fun MainConversationContent(
                     )
                 } else {
                     Spacer(modifier = Modifier.height(60.dp))
-                    CenterPanel(state = state, isConnected = isConnected)
+                    CenterPanel(
+                        state = state,
+                        isConnected = isConnected,
+                        holdToTalkEnabled = isConnected && hasPermissions,
+                        onHoldStart = { viewModel.onHoldToTalkPressed() },
+                        onHoldEnd = { viewModel.onHoldToTalkReleased() }
+                    )
                     Spacer(modifier = Modifier.weight(1f))
                 }
                 
@@ -378,7 +381,10 @@ private fun AuroraDecor() {
 @Composable
 private fun CenterPanel(
     state: ConversationState,
-    isConnected: Boolean
+    isConnected: Boolean,
+    holdToTalkEnabled: Boolean,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit
 ) {
     val pulse = rememberInfiniteTransition(label = "orbPulse")
     val scale by pulse.animateFloat(
@@ -390,6 +396,7 @@ private fun CenterPanel(
         ),
         label = "orbScale"
     )
+    val coroutineScope = rememberCoroutineScope()
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
@@ -400,10 +407,34 @@ private fun CenterPanel(
                 .background(Color.White.copy(alpha = 0.3f), CircleShape)
                 .border(BorderStroke(4.dp, Color.White), CircleShape)
                 .padding(4.dp)
+                .pointerInput(holdToTalkEnabled) {
+                    awaitEachGesture {
+                        awaitFirstDown()
+                        if (!holdToTalkEnabled) return@awaitEachGesture
+
+                        var pressed = true
+                        var started = false
+                        val pressJob = coroutineScope.launch {
+                            delay(180)
+                            if (pressed) {
+                                onHoldStart()
+                                started = true
+                            }
+                        }
+
+                        do {
+                            val event = awaitPointerEvent()
+                        } while (event.changes.any { it.pressed })
+
+                        pressed = false
+                        pressJob.cancel()
+                        if (started) onHoldEnd()
+                    }
+                }
         ) {
             Image(
                 painter = painterResource(id = com.xiaozhi.ai.R.drawable.doubao),
-                contentDescription = "Doubao",
+                contentDescription = "长按说话",
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(CircleShape),
@@ -416,6 +447,13 @@ private fun CenterPanel(
             text = stateTitle(state, isConnected),
             color = AuraText,
             style = TextStyle(fontSize = 26.sp, fontWeight = FontWeight.Black)
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = stateSubtitle(state, isConnected),
+            color = AuraSubText,
+            style = TextStyle(fontSize = 14.sp),
+            textAlign = TextAlign.Center
         )
     }
 }
@@ -442,7 +480,7 @@ private fun stateSubtitle(state: ConversationState, isConnected: Boolean): Strin
         ConversationState.LISTENING -> "正在为您服务"
         ConversationState.PROCESSING -> "正在生成回复"
         ConversationState.SPEAKING -> "正在回复您"
-        ConversationState.IDLE -> ""
+        ConversationState.IDLE -> "长按头像说话"
     }
 }
 
@@ -466,50 +504,6 @@ private fun SmallGlassAction(
             contentOverlay?.invoke()
         }
     }
-}
-
-@Composable
-private fun HoldToTalkOverlay(
-    isConnected: Boolean,
-    hasPermissions: Boolean,
-    viewModel: ConversationViewModel
-) {
-    val coroutineScope = rememberCoroutineScope()
-    var pressed by remember { mutableStateOf(false) }
-    var longPressJob by remember { mutableStateOf<Job?>(null) }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(isConnected, hasPermissions) {
-                awaitEachGesture {
-                    awaitFirstDown()
-                    if (!isConnected || !hasPermissions) {
-                        return@awaitEachGesture
-                    }
-
-                    pressed = true
-                    var started = false
-                    longPressJob = coroutineScope.launch {
-                        delay(180)
-                        if (pressed) {
-                            viewModel.startListening()
-                            started = true
-                        }
-                    }
-
-                    do {
-                        val event = awaitPointerEvent()
-                    } while (event.changes.any { it.pressed })
-
-                    pressed = false
-                    longPressJob?.cancel()
-                    if (started) {
-                        viewModel.stopListening()
-                    }
-                }
-            }
-    )
 }
 
 @Composable

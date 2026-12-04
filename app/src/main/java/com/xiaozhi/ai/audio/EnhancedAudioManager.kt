@@ -93,14 +93,34 @@ class EnhancedAudioManager(private val context: Context) {
         }
 
         val bufferSize = AudioRecord.getMinBufferSize(RECORD_SAMPLE_RATE, CHANNELS, AUDIO_FORMAT)
-        
-        audioRecord = AudioRecord(
+        if (bufferSize <= 0) {
+            throw IllegalStateException("设备不支持 16kHz 单声道录音")
+        }
+
+        // AIR1201-D01 等老旧 Android 8.0 设备可能不支持 VOICE_COMMUNICATION，
+        // 依次回退到 MIC，避免直接初始化失败。
+        val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            RECORD_SAMPLE_RATE,
-            CHANNELS,
-            AUDIO_FORMAT,
-            bufferSize * 2
+            MediaRecorder.AudioSource.MIC
         )
+        var lastException: Exception? = null
+        for (source in sources) {
+            try {
+                audioRecord = AudioRecord(
+                    source,
+                    RECORD_SAMPLE_RATE,
+                    CHANNELS,
+                    AUDIO_FORMAT,
+                    maxOf(bufferSize * 2, FRAME_SIZE * 2)
+                )
+                break
+            } catch (e: Exception) {
+                lastException = e
+            }
+        }
+        if (audioRecord == null) {
+            throw lastException ?: IllegalStateException("无法创建 AudioRecord")
+        }
 
         // 设置AEC和NS
         setupAudioEffects()
@@ -178,6 +198,9 @@ class EnhancedAudioManager(private val context: Context) {
 
         audioRecord?.let { record ->
             try {
+                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                    throw IllegalStateException("AudioRecord 未初始化")
+                }
                 record.startRecording()
                 isRecording = true
                 Log.d(TAG, "开始录音")
@@ -213,7 +236,9 @@ class EnhancedAudioManager(private val context: Context) {
         if (!isRecording) return
 
         isRecording = false
-        audioRecord?.stop()
+        if (audioRecord?.state == AudioRecord.RECORDSTATE_RECORDING) {
+            audioRecord?.stop()
+        }
         Log.d(TAG, "停止录音")
     }
 

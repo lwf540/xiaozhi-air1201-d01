@@ -323,9 +323,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 _isConnected.value = true
                 _state.value = ConversationState.IDLE
                 _errorMessage.value = null
-                
-                // 连接成功后自动进入对话模式
-                startAutoConversation()
+
+                // AIR1201-D01 使用长按说话模式，连接后不自动常驻拾音
+                Log.d(TAG, "已连接，等待长按头像开始说话")
             }
 
             is WebSocketEvent.Disconnected -> {
@@ -487,6 +487,27 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // 发送开始聆听消息
         webSocketManager.sendStartListening("manual")
         Log.d(TAG, "开始手动聆听")
+    }
+
+    /**
+     * 长按头像按下：空闲时开始聆听；正在回答/思考时先打断。
+     * 供 AIR1201-D01 等无离线唤醒词的设备使用。
+     */
+    fun onHoldToTalkPressed() {
+        when (_state.value) {
+            ConversationState.IDLE -> startListening()
+            ConversationState.SPEAKING, ConversationState.PROCESSING -> interrupt()
+            else -> Unit
+        }
+    }
+
+    /**
+     * 长按头像松开：结束本轮聆听并发送给服务端。
+     */
+    fun onHoldToTalkReleased() {
+        if (_state.value == ConversationState.LISTENING) {
+            stopListening()
+        }
     }
 
     /**
