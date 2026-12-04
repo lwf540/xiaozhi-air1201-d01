@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.*
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import androidx.annotation.RequiresPermission
@@ -12,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.xiaozhi.ai.audio.utils.OpusDecoder
 import com.xiaozhi.ai.audio.utils.OpusEncoder
 import com.xiaozhi.ai.audio.utils.OpusStreamPlayer
+import com.xiaozhi.ai.audio.utils.StereoArrayProcessor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -48,9 +50,19 @@ class EnhancedAudioManager(private val context: Context) {
     private val _audioEvents = MutableSharedFlow<AudioEvent>()
     val audioEvents: SharedFlow<AudioEvent> = _audioEvents
 
-    // AEC和NS处理器
+    // AEC/NS/AGC 处理器
     private var acousticEchoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var automaticGainControl: AutomaticGainControl? = null
+
+    // 双麦克风阵列
+    // AIR1201-D01 硬件为双麦（NVRAM dualMicFlag=1, numMicString=2）。
+    // 优先尝试立体声采集 + 应用层波束成形；不成功则回退单声道 VOICE_COMMUNICATION。
+    private var stereoArrayProcessor: StereoArrayProcessor? = null
+    private var useStereoArray = false
+    private var activeChannelConfig = CHANNELS
+    private var activeFrameSize = FRAME_SIZE
+    val isDualMicEnabled: Boolean get() = useStereoArray
 
     // Opus编解码器
     private var opusEncoder: OpusEncoder? = null
@@ -163,18 +175,82 @@ class EnhancedAudioManager(private val context: Context) {
         }
         Log.d(TAG, "选用音源=$selectedSource peak=$bestPeak")
 
+        // 双麦克风阵列：在最佳音源上尝试立体声采集。
+        // 只有当左右声道都确实采到不同信号时才启用波束成形；
+        // 否则静默回退到已验证可用的单声道，绝不破坏现有收音能力。
+        val stereoBufferSize = AudioRecord.getMinBufferSize(
+            RECORD_SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AUDIO_FORMAT
+        )
+        if (stereoBufferSize > 0) {
+            try {
+                val stereoProbe = AudioRecord(
+                    selectedSource,
+                    RECORD_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AUDIO_FORMAT,
+                    maxOf(stereoBufferSize * 2, FRAME_SIZE * 4)
+                )
+                if (stereoProbe.state == AudioRecord.STATE_INITIALIZED) {
+                    stereoProbe.startRecording()
+                    val scratch = ByteArray(FRAME_SIZE * 2)
+                    var probeResult = StereoArrayProcessor.ProbeResult(false, 0, 0, 0f)
+                    repeat(6) {
+                        val n = stereoProbe.read(scratch, 0, scratch.size)
+                        if (n >= 4) {
+                            probeResult = stereoArrayProcessor?.probeStereo(scratch.copyOf(n))
+                                ?: StereoArrayProcessor(false).probeStereo(scratch.copyOf(n))
+                        }
+                    }
+                    try { stereoProbe.stop() } catch (_: Exception) {}
+                    stereoProbe.release()
+                    Log.d(TAG, "双麦探测: valid=${probeResult.stereoValid} " +
+                            "L=${probeResult.leftPeak} R=${probeResult.rightPeak} " +
+                            "corr=${String.format("%.3f", probeResult.correlation)}")
+                    if (probeResult.stereoValid) {
+                        useStereoArray = true
+                        activeChannelConfig = AudioFormat.CHANNEL_IN_STEREO
+                        activeFrameSize = FRAME_SIZE * 2
+                        stereoArrayProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
+                        Log.d(TAG, "双麦克风阵列已启用：立体声采集 + 延迟求和波束成形")
+                    }
+                } else {
+                    stereoProbe.release()
+                    Log.w(TAG, "立体声 AudioRecord 初始化失败，回退单声道")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "双麦探测异常，回退单声道: ${e.message}")
+                useStereoArray = false
+            }
+        } else {
+            Log.w(TAG, "设备不支持 16kHz 立体声采集，回退单麦克风")
+        }
+
         audioRecord = AudioRecord(
             selectedSource,
             RECORD_SAMPLE_RATE,
-            CHANNELS,
+            activeChannelConfig,
             AUDIO_FORMAT,
-            maxOf(bufferSize * 2, FRAME_SIZE * 2)
+            maxOf(bufferSize * 2, activeFrameSize * 2)
         )
+        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+            // 立体声创建失败时最后兜底回退单声道
+            Log.w(TAG, "阵列录音器创建失败，回退单声道")
+            useStereoArray = false
+            activeChannelConfig = CHANNELS
+            activeFrameSize = FRAME_SIZE
+            audioRecord = AudioRecord(
+                selectedSource,
+                RECORD_SAMPLE_RATE,
+                CHANNELS,
+                AUDIO_FORMAT,
+                maxOf(bufferSize * 2, FRAME_SIZE * 2)
+            )
+        }
         if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
             throw lastException ?: IllegalStateException("无法创建 AudioRecord")
         }
 
-        // 设置AEC和NS
+        // 设置 AEC/NS/AGC
         setupAudioEffects()
     }
 
@@ -200,6 +276,15 @@ class EnhancedAudioManager(private val context: Context) {
                     Log.d(TAG, "NS已启用")
                 } else {
                     Log.w(TAG, "设备不支持NS")
+                }
+
+                // 自动增益控制：双麦阵列合并后电平变化较大，AGC 保持上行音量稳定
+                if (AutomaticGainControl.isAvailable()) {
+                    automaticGainControl = AutomaticGainControl.create(record.audioSessionId)
+                    automaticGainControl?.enabled = true
+                    Log.d(TAG, "AGC已启用")
+                } else {
+                    Log.w(TAG, "设备不支持AGC")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "设置音频效果失败", e)
@@ -255,21 +340,28 @@ class EnhancedAudioManager(private val context: Context) {
                 }
                 record.startRecording()
                 isRecording = true
-                Log.d(TAG, "开始录音")
+                stereoArrayProcessor?.reset()
+                Log.d(TAG, "开始录音 dualMic=$useStereoArray")
 
                 scope.launch {
-                    val buffer = ByteArray(FRAME_SIZE)
+                    val buffer = ByteArray(activeFrameSize)
                     var frameCount = 0
                     var windowPeak = 0
                     var windowNonZero = 0
                     while (isRecording) {
                         val bytesRead = record.read(buffer, 0, buffer.size)
                         if (bytesRead > 0) {
+                            // 双麦阵列：先把立体声合并为单声道，后续统计/编码只看合并结果
+                            val pcm = if (useStereoArray && bytesRead >= 4) {
+                                stereoArrayProcessor?.process(buffer.copyOf(bytesRead)) ?: buffer.copyOf(bytesRead)
+                            } else {
+                                buffer.copyOf(bytesRead)
+                            }
                             // 定量诊断：每 50 帧输出一次 PCM 幅度，用于定位静音采集
                             var i = 0
-                            while (i + 1 < bytesRead) {
-                                val sample = ((buffer[i].toInt() and 0xFF) or
-                                        (buffer[i + 1].toInt() shl 8)).toShort().toInt()
+                            while (i + 1 < pcm.size) {
+                                val sample = ((pcm[i].toInt() and 0xFF) or
+                                        (pcm[i + 1].toInt() shl 8)).toShort().toInt()
                                 if (sample != 0) windowNonZero++
                                 val amplitude = kotlin.math.abs(sample)
                                 if (amplitude > windowPeak) windowPeak = amplitude
@@ -277,15 +369,16 @@ class EnhancedAudioManager(private val context: Context) {
                             }
                             frameCount++
                             if (frameCount >= 50) {
-                                Log.d(TAG, "PCM幅度统计(50帧): nonZero=$windowNonZero peak=$windowPeak")
+                                Log.d(TAG, "PCM幅度统计(50帧): nonZero=$windowNonZero peak=$windowPeak " +
+                                        "dualMic=$useStereoArray")
                                 frameCount = 0
                                 windowNonZero = 0
                                 windowPeak = 0
                             }
-                            // 使用真正的Opus编码器
+                            // 使用真正的Opus编码器（始终单声道 16kHz/60ms）
                             opusEncoder?.let { encoder ->
-                                val opusData = encoder.encode(buffer.copyOf(bytesRead))
-                                opusData?.let { 
+                                val opusData = encoder.encode(pcm)
+                                opusData?.let {
                                     _audioEvents.emit(AudioEvent.AudioData(it))
                                 }
                             }
@@ -399,7 +492,9 @@ class EnhancedAudioManager(private val context: Context) {
         
         acousticEchoCanceler?.release()
         noiseSuppressor?.release()
-        
+        automaticGainControl?.release()
+        stereoArrayProcessor?.reset()
+
         audioRecord?.release()
         
         // 释放Opus编解码器资源
