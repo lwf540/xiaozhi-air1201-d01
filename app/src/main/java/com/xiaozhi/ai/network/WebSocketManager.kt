@@ -42,7 +42,17 @@ class WebSocketManager(private val context: Context) {
     private var isConnected = false
     private var isHandshakeComplete = false
     private var shouldReconnect = true
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    // 兜底：协程内任何未捕获异常只记日志，不再走默认 UncaughtExceptionHandler 杀掉整个进程
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "协程未捕获异常（已拦截，避免崩溃）", throwable)
+    }
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + exceptionHandler)
+
+    // 单一重连任务 + 连接代次：避免 onClosing/onClosed/onFailure 重复触发多个重连，
+    // 也让旧 WebSocket 的回调无法覆盖新连接状态
+    private var reconnectJob: Job? = null
+    private var connectionEpoch = 0
 
     // 会话管理
     private var sessionId: String? = null
@@ -76,7 +86,13 @@ class WebSocketManager(private val context: Context) {
         lastDeviceId = deviceId
         lastToken = token
 
-        // 重置状态
+        // 取消在途重连，递增代次使旧连接的回调全部失效
+        reconnectJob?.cancel()
+        reconnectJob = null
+        val epoch = ++connectionEpoch
+
+        // 重置状态（新 socket 尚未 onOpen，先标记未连接）
+        isConnected = false
         isHandshakeComplete = false
         sessionId = null
 
@@ -90,6 +106,7 @@ class WebSocketManager(private val context: Context) {
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (epoch != connectionEpoch) return
                 Log.d(TAG, "WebSocket连接成功，开始握手")
                 isConnected = true
                 scope.launch {
@@ -101,6 +118,7 @@ class WebSocketManager(private val context: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (epoch != connectionEpoch) return
                 Log.d(TAG, "收到文本消息: $text")
                 scope.launch {
                     handleTextMessage(text)
@@ -109,6 +127,7 @@ class WebSocketManager(private val context: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (epoch != connectionEpoch) return
                 Log.d(TAG, "收到二进制消息，长度: ${bytes.size}")
                 scope.launch {
                     _events.emit(WebSocketEvent.BinaryMessage(bytes.toByteArray()))
@@ -117,40 +136,78 @@ class WebSocketManager(private val context: Context) {
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket正在关闭: $code - $reason")
-                reconnectAfterDisconnect()
+                // OkHttp 保证后续会回调 onClosed/onFailure，重连统一在那里处理，避免重复触发。
+                // 主动回一个 close 帧，确保对方一定会完成关闭握手。
+                try {
+                    webSocket.close(1000, "ack")
+                } catch (e: Exception) {
+                    Log.w(TAG, "回应关闭帧失败", e)
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "WebSocket已关闭: $code - $reason")
-                reconnectAfterDisconnect()
+                reconnectAfterDisconnect(epoch)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (epoch != connectionEpoch) return
                 Log.e(TAG, "WebSocket连接失败", t)
                 scope.launch {
                     _events.emit(WebSocketEvent.Error("连接失败"))
                 }
-                reconnectAfterDisconnect()
+                reconnectAfterDisconnect(epoch)
             }
         })
     }
 
-    private fun reconnectAfterDisconnect() {
+    private fun reconnectAfterDisconnect(epoch: Int) {
+        // 旧连接 / 手动断开之后才到达的回调，一律忽略
+        if (epoch != connectionEpoch) {
+            Log.d(TAG, "忽略旧连接($epoch)的断开回调")
+            return
+        }
+
         isConnected = false
         isHandshakeComplete = false
         sessionId = null
         helloTimeoutJob?.cancel()
-        
+
+        // 通知 UI 停止录音/播放，避免连接已断还在空转上行音频
+        scope.launch { _events.emit(WebSocketEvent.Disconnected) }
+
         if (!shouldReconnect) {
             Log.d(TAG, "已禁用自动重连或手动关闭，跳过重连逻辑")
             return
         }
 
+        // 关键修复：必须在 delay 之前把参数快照成局部不可空值。
+        // 原来在 delay 后直接用 lastUrl!! / lastDeviceId!! / lastToken!!，
+        // 若这 2 秒内调用 disconnect() 把它们清空，就会 NPE 并杀掉整个进程。
+        val url = lastUrl
+        val deviceId = lastDeviceId
+        val token = lastToken
+        if (url == null || deviceId == null || token == null) {
+            Log.d(TAG, "重连参数已清空，跳过重连")
+            return
+        }
+
         Log.d(TAG, "连接异常断开，准备自动重连...")
-        scope.launch {
-            if (lastUrl != null && lastDeviceId != null && lastToken != null) {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            try {
                 delay(RECONNECT_DELAY)
-                connect(lastUrl!!, lastDeviceId!!, lastToken!!)
+                // delay 期间可能已手动断开、已经连上、或已发起新连接
+                if (!shouldReconnect || isConnected || epoch != connectionEpoch) {
+                    Log.d(TAG, "重连已取消（手动断开/已连接/连接代次变化）")
+                    return@launch
+                }
+                // 用进入重连前快照的不可空参数，绝不在 delay 之后再用 !!
+                Log.d(TAG, "执行自动重连")
+                reconnectJob = null
+                connect(url, deviceId, token)
+            } catch (e: Exception) {
+                Log.e(TAG, "自动重连失败（已拦截，不会崩溃）", e)
             }
         }
     }
@@ -205,12 +262,20 @@ class WebSocketManager(private val context: Context) {
      * 启动Hello超时检查
      */
     private fun startHelloTimeout() {
+        val epoch = connectionEpoch
         helloTimeoutJob = scope.launch {
             delay(HELLO_TIMEOUT)
-            if (!isHandshakeComplete) {
-                Log.e(TAG, "Hello握手超时")
+            if (!isHandshakeComplete && epoch == connectionEpoch) {
+                Log.e(TAG, "Hello握手超时，取消当前连接并触发重连")
                 _events.emit(WebSocketEvent.Error("握手超时"))
-                disconnect()
+                isConnected = false
+                // 不要用 disconnect()：它会清空连接参数并禁用自动重连，
+                // 导致一次握手超时后永远不再恢复。cancel() 会回调 onFailure 走自动重连。
+                try {
+                    webSocket?.cancel()
+                } catch (e: Exception) {
+                    Log.w(TAG, "取消超时的WebSocket失败", e)
+                }
             }
         }
     }
@@ -336,6 +401,10 @@ class WebSocketManager(private val context: Context) {
      */
     fun disconnect() {
         shouldReconnect = false
+        // 递增代次：让在途的重连协程与即将到达的 onClosed/onFailure 回调全部失效
+        connectionEpoch++
+        reconnectJob?.cancel()
+        reconnectJob = null
         helloTimeoutJob?.cancel()
         webSocket?.close(1000, "正常关闭")
         webSocket = null
