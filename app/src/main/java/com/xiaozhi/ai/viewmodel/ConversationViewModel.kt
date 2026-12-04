@@ -9,6 +9,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.xiaozhi.ai.audio.AudioEvent
 import com.xiaozhi.ai.audio.EnhancedAudioManager
+import com.xiaozhi.ai.audio.VoiceCommandHandler
 import com.xiaozhi.ai.data.ConfigManager
 import com.xiaozhi.ai.data.Message
 import com.xiaozhi.ai.data.MessageRole
@@ -42,6 +43,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private val webSocketManager = WebSocketManager(application)
     private val audioManager = EnhancedAudioManager(application)
     private val otaService = OtaService()
+    private val voiceCommandHandler = VoiceCommandHandler(application)
 
     // 状态管理
     private val _state = MutableStateFlow(ConversationState.IDLE)
@@ -383,6 +385,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                         // STT结果表示用户说话结束，停止录音
                         audioManager.stopRecording()
                         _state.value = ConversationState.PROCESSING
+
+                        // 本地语音指令（关屏/闹钟/停铃），不依赖服务端
+                        try {
+                            voiceCommandHandler.handle(text)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "本地语音指令处理失败", e)
+                        }
                     }
                 }
                 

@@ -212,6 +212,22 @@ private fun MainConversationContent(
                             .weight(1f)
                             .fillMaxWidth()
                     )
+                } else if (!isConnected) {
+                    // 待机翻页时钟：未连接时全屏展示 HH:MM:SS + 日期/星期/生肖
+                    Spacer(modifier = Modifier.height(topSpacer))
+                    FlipClock(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clickable {
+                                if (hasPermissions) viewModel.connect() else onRequestPermissions()
+                            },
+                        compact = compact,
+                        isDaytime = java.util.Calendar.getInstance().let { cal ->
+                            val m = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+                            m in (7 * 60)..(17 * 60 + 30)
+                        }
+                    )
                 } else {
                     Spacer(modifier = Modifier.height(topSpacer))
                     CenterPanel(
@@ -322,12 +338,8 @@ private fun TopBar(
             )
         }
 
-        Text(
-            text = "xiaozhi",
-            color = AuraPrimary,
-            style = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.Bold),
-            modifier = Modifier.align(Alignment.Center)
-        )
+        // 三栏时间栏：本机时间（红字）/ 日期 / 星期
+        TopBarClock(modifier = Modifier.align(Alignment.Center))
 
         Box(
             modifier = Modifier
@@ -344,6 +356,48 @@ private fun TopBar(
                 modifier = Modifier.size(24.dp)
             )
         }
+    }
+}
+
+/**
+ * 三栏时间栏：本机时间（红字）/ 日期 / 星期，按系统时间每秒刷新。
+ */
+@Composable
+private fun TopBarClock(modifier: Modifier = Modifier) {
+    var now by remember { mutableStateOf(java.util.Calendar.getInstance()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1000)
+            now = java.util.Calendar.getInstance()
+        }
+    }
+    val time = "%02d:%02d:%02d".format(
+        now.get(java.util.Calendar.HOUR_OF_DAY),
+        now.get(java.util.Calendar.MINUTE),
+        now.get(java.util.Calendar.SECOND)
+    )
+    val date = "%d/%02d/%02d".format(
+        now.get(java.util.Calendar.YEAR),
+        now.get(java.util.Calendar.MONTH) + 1,
+        now.get(java.util.Calendar.DAY_OF_MONTH)
+    )
+    val week = when (now.get(java.util.Calendar.DAY_OF_WEEK)) {
+        java.util.Calendar.MONDAY -> "周一"
+        java.util.Calendar.TUESDAY -> "周二"
+        java.util.Calendar.WEDNESDAY -> "周三"
+        java.util.Calendar.THURSDAY -> "周四"
+        java.util.Calendar.FRIDAY -> "周五"
+        java.util.Calendar.SATURDAY -> "周六"
+        else -> "周日"
+    }
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(time, color = Color(0xFFE53935), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        Text(date, color = AuraSubText, fontSize = 13.sp)
+        Text(week, color = AuraPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
     }
 }
 

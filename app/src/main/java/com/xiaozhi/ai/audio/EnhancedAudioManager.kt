@@ -193,12 +193,12 @@ class EnhancedAudioManager(private val context: Context) {
                 if (stereoProbe.state == AudioRecord.STATE_INITIALIZED) {
                     stereoProbe.startRecording()
                     val scratch = ByteArray(FRAME_SIZE * 2)
+                    val probeProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
                     var probeResult = StereoArrayProcessor.ProbeResult(false, 0, 0, 0f)
                     repeat(6) {
                         val n = stereoProbe.read(scratch, 0, scratch.size)
                         if (n >= 4) {
-                            probeResult = stereoArrayProcessor?.probeStereo(scratch.copyOf(n))
-                                ?: StereoArrayProcessor(false).probeStereo(scratch.copyOf(n))
+                            probeResult = probeProcessor.probeStereo(scratch.copyOf(n))
                         }
                     }
                     try { stereoProbe.stop() } catch (_: Exception) {}

@@ -2,9 +2,12 @@ package com.xiaozhi.ai
 
 import android.os.Bundle
 import android.util.Log
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
@@ -14,7 +17,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.xiaozhi.ai.audio.AlarmScheduler
 import com.xiaozhi.ai.data.ConfigManager
+import com.xiaozhi.ai.data.DisplaySettings
 import com.xiaozhi.ai.ui.ConversationScreen
 import com.xiaozhi.ai.ui.SettingsScreen
 import com.xiaozhi.ai.ui.theme.DarkColorScheme
@@ -37,14 +42,32 @@ class MainActivity : ComponentActivity() {
         
         Log.d(TAG, "应用启动，开始初始化...")
         
+        // 恢复断电前的闹钟调度
+        try {
+            AlarmScheduler(this).rescheduleAll()
+        } catch (e: Exception) {
+            Log.w(TAG, "恢复闹钟失败", e)
+        }
+
         setContent {
+            val context = LocalContext.current
+            val displaySettings = remember { DisplaySettings(context) }
+            val isDay by remember { mutableStateOf(displaySettings.isDaytimeNow()) }
+
+            // 亮度持久化：0-100 映射到系统 Window 亮度
+            LaunchedEffect(Unit) {
+                val lp = window.attributes
+                lp.screenBrightness =
+                    (displaySettings.brightness / 100f).coerceIn(0.01f, 1f)
+                window.attributes = lp
+            }
+
             YTheme(
-                darkTheme = true
+                darkTheme = !isDay
             ) {
-                val context = LocalContext.current
                 val configManager = remember { ConfigManager(context) }
                 val navController = rememberNavController()
-                
+
                 // 获取当前配置
                 val currentConfig = configManager.loadConfig()
                 
@@ -60,7 +83,18 @@ class MainActivity : ComponentActivity() {
                     color = DarkColorScheme.background
                 ) {
                     val conversationViewModel: ConversationViewModel = viewModel()
-                    
+
+                    // 10 分钟无对话自动息屏：定时检查，仅覆盖黑色遮罩（真息屏需系统休眠，
+                    // 这里用全黑遮罩 + 亮度降到最低实现等效效果，点击任意处立即恢复）。
+                    var screenAsleep by remember { mutableStateOf(false) }
+                    LaunchedEffect(Unit) {
+                        while (true) {
+                            kotlinx.coroutines.delay(30_000L)
+                            if (displaySettings.shouldSleep()) screenAsleep = true
+                        }
+                    }
+
+                    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
                     NavHost(
                         navController = navController,
                         startDestination = startDestination
@@ -108,6 +142,24 @@ class MainActivity : ComponentActivity() {
                                 }
                             )
                         }
+                    }
+
+                    // 息屏遮罩：点击任意位置唤醒并恢复亮度
+                    if (screenAsleep) {
+                        androidx.compose.foundation.layout.Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(androidx.compose.ui.graphics.Color.Black)
+                                .clickable {
+                                    displaySettings.wakeUp()
+                                    screenAsleep = false
+                                    val lp = window.attributes
+                                    lp.screenBrightness =
+                                        (displaySettings.brightness / 100f).coerceIn(0.01f, 1f)
+                                    window.attributes = lp
+                                }
+                        )
+                    }
                     }
                 }
             }
