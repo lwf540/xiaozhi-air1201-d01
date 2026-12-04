@@ -35,12 +35,12 @@ class HanziStrokeRepository(context: Context) {
             val magic = byteArrayOf(bb.get(0), bb.get(1), bb.get(2), bb.get(3))
             if (String(magic, StandardCharsets.US_ASCII) != "HZ01") {
                 Log.w(TAG, "hanzi.bin magic 不匹配: ${String(magic, StandardCharsets.US_ASCII)}")
-                return
+            } else {
+                count = java.lang.Short.toUnsignedInt(bb.getShort(4))
+                indexOffset = 8
+                buffer = bb
+                Log.d(TAG, "笔顺包已加载: $count 字, ${bytes.size} 字节")
             }
-            count = java.lang.Short.toUnsignedInt(bb.getShort(4))
-            indexOffset = 8
-            buffer = bb
-            Log.d(TAG, "笔顺包已加载: $count 字, ${bytes.size} 字节")
         } catch (e: Exception) {
             Log.e(TAG, "加载 hanzi.bin 失败", e)
         }

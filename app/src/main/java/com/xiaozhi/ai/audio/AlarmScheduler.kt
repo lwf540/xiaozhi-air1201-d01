@@ -109,7 +109,8 @@ class AlarmReceiver : BroadcastReceiver() {
                 Log.w("AlarmReceiver", "MI.pcm 不存在，回退系统铃声", e)
                 null
             }
-            if (!pcm.isNullOrEmpty()) {
+            val pcmData = pcm
+            if (pcmData != null && pcmData.isNotEmpty()) {
                 try {
                     val sampleRate = 16000
                     val minBuf = AudioTrack.getMinBufferSize(
@@ -131,15 +132,15 @@ class AlarmReceiver : BroadcastReceiver() {
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                 .build()
                         )
-                        .setBufferSizeInBytes(maxOf(minBuf, pcm.size))
+                        .setBufferSizeInBytes(maxOf(minBuf, pcmData.size))
                         .setTransferMode(AudioTrack.MODE_STATIC)
                         .build()
-                    track.write(pcm, 0, pcm.size)
+                    track.write(pcmData, 0, pcmData.size)
                     track.setLooping(true)
                     track.play()
                     pcmTrack = track
                     startedAt = System.currentTimeMillis()
-                    Log.d("AlarmReceiver", "MI.pcm 闹钟响铃开始: ${pcm.size} 字节")
+                    Log.d("AlarmReceiver", "MI.pcm 闹钟响铃开始: ${pcmData.size} 字节")
                     return
                 } catch (e: Exception) {
                     Log.e("AlarmReceiver", "MI.pcm 播放失败，回退系统铃声", e)
