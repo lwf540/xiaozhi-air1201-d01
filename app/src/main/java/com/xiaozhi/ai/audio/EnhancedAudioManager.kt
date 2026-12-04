@@ -97,28 +97,80 @@ class EnhancedAudioManager(private val context: Context) {
             throw IllegalStateException("设备不支持 16kHz 单声道录音")
         }
 
-        // AIR1201-D01 是平板，没有通话麦克风，VOICE_COMMUNICATION 可能创建成功
-        // 但采集到静音。因此把普通 MIC 放在首位，保证一定能采到声音。
+        // AIR1201-D01 是 Rokid 语音方案定制机。原厂语音前端被禁用后，
+        // Android 标准录音路径可能读到全零 PCM（表现为上行全是 8 字节静音帧）。
+        // 这里静默探测各个可用音源，选出真正有信号的一路；全程不播放任何声音。
         val sources = intArrayOf(
             MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.DEFAULT,
+            MediaRecorder.AudioSource.CAMCORDER
         )
         var lastException: Exception? = null
+        var selectedSource = MediaRecorder.AudioSource.MIC
+        var bestPeak = 0
         for (source in sources) {
             try {
-                audioRecord = AudioRecord(
+                val probe = AudioRecord(
                     source,
                     RECORD_SAMPLE_RATE,
                     CHANNELS,
                     AUDIO_FORMAT,
                     maxOf(bufferSize * 2, FRAME_SIZE * 2)
                 )
-                break
+                if (probe.state != AudioRecord.STATE_INITIALIZED) {
+                    Log.w(TAG, "音源 $source 初始化失败，跳过")
+                    probe.release()
+                    continue
+                }
+                probe.startRecording()
+                val scratch = ByteArray(FRAME_SIZE)
+                var peak = 0
+                var nonZero = 0
+                repeat(4) {
+                    val n = probe.read(scratch, 0, scratch.size)
+                    if (n > 0) {
+                        var i = 0
+                        while (i + 1 < n) {
+                            val sample = ((scratch[i].toInt() and 0xFF) or
+                                    (scratch[i + 1].toInt() shl 8)).toShort().toInt()
+                            if (sample != 0) nonZero++
+                            val amplitude = kotlin.math.abs(sample)
+                            if (amplitude > peak) peak = amplitude
+                            i += 2
+                        }
+                    }
+                }
+                try {
+                    probe.stop()
+                } catch (_: Exception) {
+                    // 部分音源可能未真正进入录音状态，忽略即可
+                }
+                probe.release()
+                Log.d(TAG, "音源探测 source=$source nonZero=$nonZero peak=$peak")
+                if (nonZero > 0 && peak > bestPeak) {
+                    bestPeak = peak
+                    selectedSource = source
+                }
             } catch (e: Exception) {
                 lastException = e
+                Log.w(TAG, "音源 $source 探测异常: ${e.message}")
             }
         }
-        if (audioRecord == null) {
+        if (bestPeak == 0) {
+            Log.e(TAG, "所有音源均采集到静音(全零 PCM)，属于系统音频路由问题，需重启设备")
+        }
+        Log.d(TAG, "选用音源=$selectedSource peak=$bestPeak")
+
+        audioRecord = AudioRecord(
+            selectedSource,
+            RECORD_SAMPLE_RATE,
+            CHANNELS,
+            AUDIO_FORMAT,
+            maxOf(bufferSize * 2, FRAME_SIZE * 2)
+        )
+        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
             throw lastException ?: IllegalStateException("无法创建 AudioRecord")
         }
 
@@ -207,9 +259,29 @@ class EnhancedAudioManager(private val context: Context) {
 
                 scope.launch {
                     val buffer = ByteArray(FRAME_SIZE)
+                    var frameCount = 0
+                    var windowPeak = 0
+                    var windowNonZero = 0
                     while (isRecording) {
                         val bytesRead = record.read(buffer, 0, buffer.size)
                         if (bytesRead > 0) {
+                            // 定量诊断：每 50 帧输出一次 PCM 幅度，用于定位静音采集
+                            var i = 0
+                            while (i + 1 < bytesRead) {
+                                val sample = ((buffer[i].toInt() and 0xFF) or
+                                        (buffer[i + 1].toInt() shl 8)).toShort().toInt()
+                                if (sample != 0) windowNonZero++
+                                val amplitude = kotlin.math.abs(sample)
+                                if (amplitude > windowPeak) windowPeak = amplitude
+                                i += 2
+                            }
+                            frameCount++
+                            if (frameCount >= 50) {
+                                Log.d(TAG, "PCM幅度统计(50帧): nonZero=$windowNonZero peak=$windowPeak")
+                                frameCount = 0
+                                windowNonZero = 0
+                                windowPeak = 0
+                            }
                             // 使用真正的Opus编码器
                             opusEncoder?.let { encoder ->
                                 val opusData = encoder.encode(buffer.copyOf(bytesRead))
