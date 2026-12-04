@@ -13,10 +13,9 @@ import androidx.compose.foundation.LocalOverscrollConfiguration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -58,7 +57,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,7 +66,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -76,6 +73,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -86,8 +84,6 @@ import com.xiaozhi.ai.data.Message
 import com.xiaozhi.ai.data.MessageRole
 import com.xiaozhi.ai.viewmodel.ConversationState
 import com.xiaozhi.ai.viewmodel.ConversationViewModel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 private val AuraBgTop = Color(0xFFF8F9FF)
 private val AuraBgBottom = Color(0xFFFBF5FF)
@@ -183,7 +179,7 @@ private fun MainConversationContent(
             )
         }
     ) { padding ->
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
@@ -193,7 +189,14 @@ private fun MainConversationContent(
                 )
                 .padding(padding)
         ) {
-             AuroraDecor()
+            // AIR1201-D01 物理屏 1024x600，横屏可用高度很小。
+            // 按可用高度自适应，避免通话按钮被挤出屏幕导致点不到。
+            val compact = maxHeight < 620.dp
+            val orbSize: Dp = if (compact) 150.dp else 240.dp
+            val topSpacer: Dp = if (compact) 8.dp else 60.dp
+            val titleGap: Dp = if (compact) 8.dp else 26.dp
+
+            AuroraDecor()
 
             Column(
                 modifier = Modifier
@@ -210,11 +213,13 @@ private fun MainConversationContent(
                             .fillMaxWidth()
                     )
                 } else {
-                    Spacer(modifier = Modifier.height(60.dp))
+                    Spacer(modifier = Modifier.height(topSpacer))
                     CenterPanel(
                         state = state,
                         isConnected = isConnected,
                         holdToTalkEnabled = isConnected && hasPermissions,
+                        orbSize = orbSize,
+                        titleGap = titleGap,
                         onHoldStart = { viewModel.onHoldToTalkPressed() },
                         onHoldEnd = { viewModel.onHoldToTalkReleased() }
                     )
@@ -223,6 +228,7 @@ private fun MainConversationContent(
                 
                 CallControlBar(
                     isConnected = isConnected,
+                    compact = compact,
                     onStartCall = {
                         if (hasPermissions) {
                             viewModel.connect()
@@ -383,6 +389,8 @@ private fun CenterPanel(
     state: ConversationState,
     isConnected: Boolean,
     holdToTalkEnabled: Boolean,
+    orbSize: Dp,
+    titleGap: Dp,
     onHoldStart: () -> Unit,
     onHoldEnd: () -> Unit
 ) {
@@ -396,40 +404,19 @@ private fun CenterPanel(
         ),
         label = "orbScale"
     )
-    val coroutineScope = rememberCoroutineScope()
-
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             modifier = Modifier
-                .size(240.dp)
+                .size(orbSize)
                 .scale(if (state == ConversationState.LISTENING || state == ConversationState.SPEAKING) scale else 1f)
                 .shadow(24.dp, CircleShape, ambientColor = AuraPrimary.copy(alpha = 0.15f))
                 .background(Color.White.copy(alpha = 0.3f), CircleShape)
                 .border(BorderStroke(4.dp, Color.White), CircleShape)
                 .padding(4.dp)
-                .pointerInput(holdToTalkEnabled) {
-                    awaitEachGesture {
-                        awaitFirstDown()
-                        if (!holdToTalkEnabled) return@awaitEachGesture
-
-                        var pressed = true
-                        var started = false
-                        val pressJob = coroutineScope.launch {
-                            delay(180)
-                            if (pressed) {
-                                onHoldStart()
-                                started = true
-                            }
-                        }
-
-                        do {
-                            val event = awaitPointerEvent()
-                        } while (event.changes.any { it.pressed })
-
-                        pressed = false
-                        pressJob.cancel()
-                        if (started) onHoldEnd()
-                    }
+                .clickable(enabled = holdToTalkEnabled) {
+                    // 单击即可打断当前回答；正常说话由 auto 模式自动拾音。
+                    // 使用 clickable 而非长按手势，兼容 AIR1201-D01 的触摸事件。
+                    onHoldStart()
                 }
         ) {
             Image(
@@ -442,7 +429,7 @@ private fun CenterPanel(
             )
         }
 
-        Spacer(modifier = Modifier.height(26.dp))
+        Spacer(modifier = Modifier.height(titleGap))
         Text(
             text = stateTitle(state, isConnected),
             color = AuraText,
@@ -480,7 +467,7 @@ private fun stateSubtitle(state: ConversationState, isConnected: Boolean): Strin
         ConversationState.LISTENING -> "请直接说话"
         ConversationState.PROCESSING -> "正在生成回复"
         ConversationState.SPEAKING -> "正在回复您"
-        ConversationState.IDLE -> "点击头像可打断"
+        ConversationState.IDLE -> "点击头像可打断回答"
     }
 }
 
@@ -509,17 +496,19 @@ private fun SmallGlassAction(
 @Composable
 private fun CallControlBar(
     isConnected: Boolean,
+    compact: Boolean,
     onStartCall: () -> Unit,
     onHangup: () -> Unit
 ) {
     val backgroundColor = if (isConnected) Color(0xFFBD1620) else Color(0xFF4CAF50)
     val icon = if (isConnected) Icons.Outlined.Close else Icons.Outlined.Call
     val onClick = if (isConnected) onHangup else onStartCall
+    val buttonSize: Dp = if (compact) 60.dp else 82.dp
 
     Box(
         modifier = Modifier
-            .padding(vertical = 14.dp)
-            .size(82.dp)
+            .padding(vertical = if (compact) 6.dp else 14.dp)
+            .size(buttonSize)
             .shadow(8.dp, CircleShape)
             .background(backgroundColor, CircleShape)
             .clip(CircleShape)
