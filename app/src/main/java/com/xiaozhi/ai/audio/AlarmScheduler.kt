@@ -136,7 +136,6 @@ class AlarmReceiver : BroadcastReceiver() {
                         .setTransferMode(AudioTrack.MODE_STATIC)
                         .build()
                     track.write(pcmData, 0, pcmData.size)
-                    track.setLooping(true)
                     track.play()
                     pcmTrack = track
                     startedAt = System.currentTimeMillis()
