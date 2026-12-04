@@ -11,6 +11,7 @@ import com.xiaozhi.ai.audio.AudioEvent
 import com.xiaozhi.ai.audio.EnhancedAudioManager
 import com.xiaozhi.ai.audio.VoiceCommandHandler
 import com.xiaozhi.ai.data.ConfigManager
+import com.xiaozhi.ai.data.HanziStrokeRepository
 import com.xiaozhi.ai.data.Message
 import com.xiaozhi.ai.data.MessageRole
 import com.xiaozhi.ai.data.XiaozhiConfig
@@ -18,6 +19,8 @@ import com.xiaozhi.ai.network.WebSocketEvent
 import com.xiaozhi.ai.network.WebSocketManager
 import com.xiaozhi.ai.network.OtaService
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -37,11 +40,13 @@ enum class ConversationState {
 class ConversationViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "ConversationViewModel"
+        private const val CLOCK_FALLBACK_DELAY_MS = 15_000L
     }
 
     private val gson = Gson()
     private val webSocketManager = WebSocketManager(application)
     private val audioManager = EnhancedAudioManager(application)
+    private val hanziRepo = HanziStrokeRepository(application)
     private val otaService = OtaService()
     private val voiceCommandHandler = VoiceCommandHandler(application) { mode ->
         audioManager.setMicMode(mode)
@@ -70,6 +75,37 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     // 字幕显示状态
     private val _showSubtitles = MutableStateFlow(false)
     val showSubtitles: StateFlow<Boolean> = _showSubtitles.asStateFlow()
+
+    // 是否显示翻页时钟：对话结束后延迟 15 秒再翻回，避免收音一停就秒跳
+    private val _showClock = MutableStateFlow(true)
+    val showClock: StateFlow<Boolean> = _showClock.asStateFlow()
+    private var clockDelayJob: Job? = null
+
+    // 汉字笔顺动画：TTS 播完后显示，新提问或点屏收起
+    private val _hanziGlyph = MutableStateFlow<HanziStrokeRepository.Glyph?>(null)
+    val hanziGlyph: StateFlow<HanziStrokeRepository.Glyph?> = _hanziGlyph.asStateFlow()
+    private var pendingGlyph: HanziStrokeRepository.Glyph? = null
+
+    fun dismissHanziAnimation() {
+        _hanziGlyph.value = null
+    }
+
+    /** 有对话活动：立即显示对话界面并取消待执行的翻回时钟任务。 */
+    private fun keepConversationUi() {
+        clockDelayJob?.cancel()
+        clockDelayJob = null
+        _showClock.value = false
+    }
+
+    /** 对话结束/断连：延迟 15 秒后再翻回时钟。 */
+    private fun scheduleShowClock() {
+        clockDelayJob?.cancel()
+        clockDelayJob = viewModelScope.launch {
+            delay(CLOCK_FALLBACK_DELAY_MS)
+            _showClock.value = true
+            Log.d(TAG, "对话结束 15 秒后翻回翻页时钟")
+        }
+    }
 
     // 配置管理
     private val configManager = ConfigManager(application)
@@ -327,6 +363,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 _isConnected.value = true
                 _state.value = ConversationState.IDLE
                 _errorMessage.value = null
+                keepConversationUi()
 
                 // AIR1201-D01 无离线唤醒、且老平板长按手势不可靠，
                 // 连接后直接进入 auto 模式：用户点通话键后直接说话，服务端 VAD 自动断句。
@@ -339,6 +376,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 _state.value = ConversationState.IDLE
                 audioManager.stopRecording()
                 audioManager.stopPlaying()
+                scheduleShowClock()
             }
 
             is WebSocketEvent.TextMessage -> {
@@ -384,6 +422,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             role = MessageRole.USER,
                             content = text
                         ))
+                        // 新提问：收起上一轮保留的笔顺动画
+                        _hanziGlyph.value = null
                         // STT结果表示用户说话结束，停止录音
                         audioManager.stopRecording()
                         _state.value = ConversationState.PROCESSING
@@ -415,6 +455,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             val text = json.get("text")?.asString
                             if (!text.isNullOrEmpty()) {
                                 updateAssistantMessage(text)
+                                // 预取第一个可动画的汉字，等 TTS 播完再展示笔顺
+                                pendingGlyph = hanziRepo.firstGlyph(text)
+
+                                // 新的一句开始：收起上一轮保留的笔顺动画
+                                if (_hanziGlyph.value != null) {
+                                    _hanziGlyph.value = null
+                                }
                             }
                         }
                         "sentence_end" -> {
@@ -438,14 +485,20 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             // TTS播放结束
                             audioManager.stopPlaying()
                             Log.d(TAG, "TTS播放结束")
+
+                            // 播完展示预取的汉字笔顺（保留最后一笔直到新提问/点屏）
+                            pendingGlyph?.let { _hanziGlyph.value = it }
+                            pendingGlyph = null
                             
                             // 根据模式决定下一步
                             if (isAutoMode) {
-                                // 自动模式：继续下一轮对话
+                                // 自动模式：继续下一轮对话，保持对话界面
+                                keepConversationUi()
                                 startNextRound()
                             } else {
-                                // 手动模式：回到空闲状态
+                                // 手动模式：回到空闲状态，15 秒后翻回时钟
                                 _state.value = ConversationState.IDLE
+                                scheduleShowClock()
                             }
                         }
                     }
@@ -493,6 +546,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
 
         isAutoMode = false
+        keepConversationUi()
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
         
@@ -528,6 +582,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
 
         isAutoMode = true
+        keepConversationUi()
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
         
@@ -576,9 +631,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private fun startNextRound() {
         if (!isAutoMode || !_isConnected.value) {
             _state.value = ConversationState.IDLE
+            scheduleShowClock()
             return
         }
 
+        keepConversationUi()
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
         

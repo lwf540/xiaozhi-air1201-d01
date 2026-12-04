@@ -5,6 +5,9 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.PowerManager
@@ -93,12 +96,56 @@ class AlarmReceiver : BroadcastReceiver() {
 
     companion object {
         private var player: MediaPlayer? = null
+        private var pcmTrack: AudioTrack? = null
         private var startedAt = 0L
 
         fun startRingtone(context: Context) {
             stopRingtone()
+            // 优先播放打包进 assets 的 MI.pcm 自定义铃声（ESP32 原固件同款），
+            // 16kHz / 16bit / 单声道；加载失败时回退系统默认闹钟音。
+            val pcm = try {
+                context.assets.open("MI.pcm").use { it.readBytes() }
+            } catch (e: Exception) {
+                Log.w("AlarmReceiver", "MI.pcm 不存在，回退系统铃声", e)
+                null
+            }
+            if (!pcm.isNullOrEmpty()) {
+                try {
+                    val sampleRate = 16000
+                    val minBuf = AudioTrack.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    )
+                    val track = AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ALARM)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(maxOf(minBuf, pcm.size))
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .build()
+                    track.write(pcm, 0, pcm.size)
+                    track.setLooping(true)
+                    track.play()
+                    pcmTrack = track
+                    startedAt = System.currentTimeMillis()
+                    Log.d("AlarmReceiver", "MI.pcm 闹钟响铃开始: ${pcm.size} 字节")
+                    return
+                } catch (e: Exception) {
+                    Log.e("AlarmReceiver", "MI.pcm 播放失败，回退系统铃声", e)
+                }
+            }
             try {
-                // 使用系统默认闹钟音，需求清单中的 MI.ogg 可后续放入 res/raw 替换
                 val uri = Settings.System.DEFAULT_ALARM_ALERT_URI
                     ?: Settings.System.DEFAULT_RINGTONE_URI
                 player = MediaPlayer().apply {
@@ -108,7 +155,7 @@ class AlarmReceiver : BroadcastReceiver() {
                     start()
                 }
                 startedAt = System.currentTimeMillis()
-                Log.d("AlarmReceiver", "闹钟响铃开始")
+                Log.d("AlarmReceiver", "系统默认闹钟响铃开始")
             } catch (e: Exception) {
                 Log.e("AlarmReceiver", "闹钟播放失败", e)
             }
@@ -120,6 +167,11 @@ class AlarmReceiver : BroadcastReceiver() {
                 return false
             }
             try {
+                pcmTrack?.stop()
+            } catch (_: Exception) {}
+            pcmTrack?.release()
+            pcmTrack = null
+            try {
                 player?.stop()
             } catch (_: Exception) {}
             player?.release()
@@ -127,6 +179,8 @@ class AlarmReceiver : BroadcastReceiver() {
             return true
         }
 
-        fun isRinging(): Boolean = player?.isPlaying == true
+        fun isRinging(): Boolean =
+            pcmTrack?.state == AudioTrack.STATE_INITIALIZED && pcmTrack?.playState == AudioTrack.PLAYSTATE_PLAYING ||
+            player?.isPlaying == true
     }
 }

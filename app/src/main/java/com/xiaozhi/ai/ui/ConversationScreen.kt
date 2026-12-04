@@ -125,6 +125,8 @@ fun ConversationScreen(
     val showActivationDialog by viewModel.showActivationDialog.collectAsState()
     val activationCode by viewModel.activationCode.collectAsState()
     val showSubtitles by viewModel.showSubtitles.collectAsState()
+    val showClock by viewModel.showClock.collectAsState()
+    val hanziGlyph by viewModel.hanziGlyph.collectAsState()
     val messages by viewModel.messages.collectAsState()
 
     LaunchedEffect(permissionsState.allPermissionsGranted) {
@@ -145,10 +147,19 @@ fun ConversationScreen(
         showActivationDialog = showActivationDialog,
         activationCode = activationCode,
         showSubtitles = showSubtitles,
+        showClock = showClock,
         onToggleSubtitles = { viewModel.toggleSubtitles() },
         errorMessage = errorMessage,
         viewModel = viewModel
     )
+
+    // 汉字笔顺动画覆盖层：TTS 播完后展示，点屏收起
+    hanziGlyph?.let { glyph ->
+        HanziStrokeAnimation(
+            glyph = glyph,
+            onDismiss = { viewModel.dismissHanziAnimation() }
+        )
+    }
 }
 
 @OptIn(ExperimentalPermissionsApi::class)
@@ -163,6 +174,7 @@ private fun MainConversationContent(
     showActivationDialog: Boolean,
     activationCode: String?,
     showSubtitles: Boolean,
+    showClock: Boolean,
     onToggleSubtitles: () -> Unit,
     errorMessage: String?,
     viewModel: ConversationViewModel
@@ -214,8 +226,8 @@ private fun MainConversationContent(
                             .weight(1f)
                             .fillMaxWidth()
                     )
-                } else if (!isConnected) {
-                    // 待机翻页时钟：未连接时全屏展示 HH:MM:SS + 日期/星期/生肖
+                } else if (showClock) {
+                    // 待机翻页时钟：对话结束 15 秒后或未连接时全屏展示 HH:MM:SS + 日期/星期/生肖
                     Spacer(modifier = Modifier.height(topSpacer))
                     FlipClock(
                         modifier = Modifier
