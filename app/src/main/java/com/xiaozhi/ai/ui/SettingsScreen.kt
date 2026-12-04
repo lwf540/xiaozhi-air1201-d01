@@ -21,7 +21,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.xiaozhi.ai.data.AudioSettings
 import com.xiaozhi.ai.data.ConfigManager
+import com.xiaozhi.ai.data.MicMode
 import com.xiaozhi.ai.data.XiaozhiConfig
 
 // Aetheric Harmony Design System Colors
@@ -225,6 +227,42 @@ fun SettingsScreen(
                             value = editedConfig.token,
                             onValueChange = { editedConfig = editedConfig.copy(token = it) },
                             placeholder = "test-token"
+                        )
+                    }
+                }
+
+                // 麦克风拾音模式
+                item {
+                    val audioSettings = remember { AudioSettings(context) }
+                    var micMode by remember { mutableStateOf(audioSettings.micMode) }
+                    SettingsSection(title = "麦克风拾音模式") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MicMode.values().forEach { mode ->
+                                Button(
+                                    onClick = {
+                                        micMode = mode
+                                        audioSettings.micMode = mode
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (mode == micMode) AethericColors.Primary
+                                        else AethericColors.Primary.copy(alpha = 0.15f),
+                                        contentColor = if (mode == micMode) Color.White
+                                        else AethericColors.OnSurface
+                                    )
+                                ) {
+                                    Text(mode.label, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            "自动切换：按两路信号相关性与强度，实时在双麦波束成形 / 单路拾音间切换；切换后下一轮录音生效。",
+                            fontSize = 11.sp,
+                            color = AethericColors.OnSurfaceVariant.copy(alpha = 0.7f)
                         )
                     }
                 }

@@ -4,14 +4,20 @@ import android.content.Context
 import android.util.Log
 import com.xiaozhi.ai.data.AlarmItem
 import com.xiaozhi.ai.data.AlarmRepository
+import com.xiaozhi.ai.data.AudioSettings
 import com.xiaozhi.ai.data.DisplaySettings
+import com.xiaozhi.ai.data.MicMode
 import java.util.Calendar
 
 /**
- * 本地语音指令：在 STT 文本里识别「关掉屏幕」「叫醒我/设闹钟」「停止闹钟」等，
+ * 本地语音指令：在 STT 文本里识别「关掉屏幕」「叫醒我/设闹钟」「停止闹钟」「切换麦克风」等，
  * 不依赖服务端 MCP，断网也可用。
  */
-class VoiceCommandHandler(context: Context) {
+class VoiceCommandHandler(
+    context: Context,
+    private val onMicModeChanged: (MicMode) -> Unit = {}
+) {
+    private val audioSettings = AudioSettings(context)
     private val display = DisplaySettings(context)
     private val alarmRepo = AlarmRepository(context)
     private val scheduler = AlarmScheduler(context)
@@ -35,6 +41,20 @@ class VoiceCommandHandler(context: Context) {
                 Log.d(TAG, "语音指令：停铃")
                 true
             }
+            // 麦克风模式切换：自动 / 双麦阵列 / 单麦克风
+            t.contains("双麦克风") || t.contains("双麦") || t.contains("阵列麦克风") -> {
+                switchMic(MicMode.ARRAY)
+            }
+            t.contains("单麦克风") || t.contains("单麦") -> {
+                switchMic(MicMode.MONO)
+            }
+            t.contains("自动切换") && t.contains("麦克风") ||
+                    t.contains("麦克风自动") || t.contains("自动拾音") -> {
+                switchMic(MicMode.AUTO)
+            }
+            t.contains("切换麦克风") || t.contains("换麦克风") -> {
+                switchMic(audioSettings.micMode.next())
+            }
             t.contains("闹钟") && (t.contains("点") || t.contains("分") || COMMAND_TIME.matches(t)) -> {
                 parseAlarm(t)?.let { (h, m) ->
                     val alarm = AlarmItem(
@@ -52,6 +72,13 @@ class VoiceCommandHandler(context: Context) {
             }
             else -> false
         }
+    }
+
+    private fun switchMic(mode: MicMode): Boolean {
+        audioSettings.micMode = mode
+        onMicModeChanged(mode)
+        Log.d(TAG, "语音指令：麦克风模式 -> ${mode.label}")
+        return true
     }
 
     private fun parseAlarm(text: String): Pair<Int, Int>? {

@@ -27,6 +27,61 @@ class StereoArrayProcessor(
     private var smoothedDelay = 0
     private var frameCounter = 0
 
+    /** 最近一帧的两路信号质量，供自动切换决策使用。 */
+    var lastQuality: FrameQuality = FrameQuality(0, 0, 0f)
+        private set
+
+    data class FrameQuality(
+        val leftPeak: Int,
+        val rightPeak: Int,
+        val correlation: Float
+    )
+
+    /**
+     * 轻量评估当前帧：每 4 个采样点取 1 个，计算两路峰值与相关系数。
+     * 只做本地运算，不产生任何声音。
+     */
+    fun analyze(stereoPcm: ByteArray): FrameQuality {
+        var leftPeak = 0
+        var rightPeak = 0
+        var cross = 0.0
+        var leftEnergy = 0.0
+        var rightEnergy = 0.0
+        var count = 0
+        var i = 0
+        while (i + 3 < stereoPcm.size) {
+            val l = readSample(stereoPcm, i).toInt()
+            val r = readSample(stereoPcm, i + 2).toInt()
+            leftPeak = max(leftPeak, abs(l))
+            rightPeak = max(rightPeak, abs(r))
+            cross += l.toDouble() * r.toDouble()
+            leftEnergy += l.toDouble() * l.toDouble()
+            rightEnergy += r.toDouble() * r.toDouble()
+            count++
+            i += 16 // 16 bytes = 4 个立体声采样点
+        }
+        val denom = kotlin.math.sqrt(leftEnergy * rightEnergy)
+        val corr = if (denom > 0 && count > 0) (cross / denom).toFloat() else 0f
+        val q = FrameQuality(leftPeak, rightPeak, corr.coerceIn(-1f, 1f))
+        lastQuality = q
+        return q
+    }
+
+    /** 从立体声帧中只取一路，输出 16bit 单声道 PCM。 */
+    fun extractChannel(stereoPcm: ByteArray, preferLeft: Boolean): ByteArray {
+        val frames = stereoPcm.size / 4
+        val out = ByteArray(frames * 2)
+        val offset = if (preferLeft) 0 else 2
+        var f = 0
+        while (f < frames) {
+            val s = readSample(stereoPcm, f * 4 + offset).toInt()
+            out[f * 2] = (s and 0xFF).toByte()
+            out[f * 2 + 1] = ((s shr 8) and 0xFF).toByte()
+            f++
+        }
+        return out
+    }
+
     /**
      * 判断两通道是否都有效（非全零、且相关性不足以判为同一路复制）。
      * 探测阶段调用：若返回 false，调用方应回退到单声道路径。
@@ -68,6 +123,7 @@ class StereoArrayProcessor(
     fun process(stereoPcm: ByteArray): ByteArray {
         val frames = stereoPcm.size / 4
         if (frames <= 0) return ByteArray(0)
+        analyze(stereoPcm)
 
         // 每 8 帧重新估计一次时延，其余帧沿用平滑值，避免抖动
         if (frameCounter % 8 == 0) {
@@ -164,5 +220,6 @@ class StereoArrayProcessor(
     fun reset() {
         smoothedDelay = 0
         frameCounter = 0
+        lastQuality = FrameQuality(0, 0, 0f)
     }
 }

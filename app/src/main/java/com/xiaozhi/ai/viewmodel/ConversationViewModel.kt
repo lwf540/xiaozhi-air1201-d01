@@ -43,7 +43,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private val webSocketManager = WebSocketManager(application)
     private val audioManager = EnhancedAudioManager(application)
     private val otaService = OtaService()
-    private val voiceCommandHandler = VoiceCommandHandler(application)
+    private val voiceCommandHandler = VoiceCommandHandler(application) { mode ->
+        audioManager.setMicMode(mode)
+    }
 
     // 状态管理
     private val _state = MutableStateFlow(ConversationState.IDLE)

@@ -14,6 +14,8 @@ import com.xiaozhi.ai.audio.utils.OpusDecoder
 import com.xiaozhi.ai.audio.utils.OpusEncoder
 import com.xiaozhi.ai.audio.utils.OpusStreamPlayer
 import com.xiaozhi.ai.audio.utils.StereoArrayProcessor
+import com.xiaozhi.ai.data.AudioSettings
+import com.xiaozhi.ai.data.MicMode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -40,6 +42,11 @@ class EnhancedAudioManager(private val context: Context) {
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
         private const val FRAME_DURATION_MS = 60
         private const val FRAME_SIZE = RECORD_SAMPLE_RATE * FRAME_DURATION_MS / 1000 * 2 // 16bit = 2 bytes
+
+        // 自动切换判据：两路都有明显信号且相关性足够高才启用阵列
+        private const val AUTO_MIN_PEAK = 120        // 单路峰值门限，滤掉静音/底噪
+        private const val AUTO_CORR_THRESHOLD = 0.25f // 相关越高越可能是同一声源，阵列增益越有效
+        private const val AUTO_SWITCH_FRAMES = 12    // 连续 12 帧(约 0.72s)同向才切换，防止来回抖动
     }
 
     private var audioRecord: AudioRecord? = null
@@ -58,11 +65,17 @@ class EnhancedAudioManager(private val context: Context) {
     // 双麦克风阵列
     // AIR1201-D01 硬件为双麦（NVRAM dualMicFlag=1, numMicString=2）。
     // 优先尝试立体声采集 + 应用层波束成形；不成功则回退单声道 VOICE_COMMUNICATION。
+    private val audioSettings = AudioSettings(context)
     private var stereoArrayProcessor: StereoArrayProcessor? = null
-    private var useStereoArray = false
+    private var stereoAvailable = false          // 硬件是否支持有效立体声采集
+    private var useStereoArray = false           // 当前这一轮实际是否走阵列合并
+    private var micMode: MicMode = audioSettings.micMode
+    private var autoUseArray = true              // 自动模式的当前决策
+    private var switchVotes = 0                  // 连续同向投票数，用于滞回防抖
     private var activeChannelConfig = CHANNELS
     private var activeFrameSize = FRAME_SIZE
     val isDualMicEnabled: Boolean get() = useStereoArray
+    val currentMicMode: MicMode get() = micMode
 
     // Opus编解码器
     private var opusEncoder: OpusEncoder? = null
@@ -207,11 +220,13 @@ class EnhancedAudioManager(private val context: Context) {
                             "L=${probeResult.leftPeak} R=${probeResult.rightPeak} " +
                             "corr=${String.format("%.3f", probeResult.correlation)}")
                     if (probeResult.stereoValid) {
-                        useStereoArray = true
+                        // 立体声通道可用即固定按立体声采集；阵列/单路的取舍交给运行时模式决策，
+                        // 这样 AUTO 切换无需重建 AudioRecord，零延迟。
+                        stereoAvailable = true
                         activeChannelConfig = AudioFormat.CHANNEL_IN_STEREO
                         activeFrameSize = FRAME_SIZE * 2
                         stereoArrayProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
-                        Log.d(TAG, "双麦克风阵列已启用：立体声采集 + 延迟求和波束成形")
+                        Log.d(TAG, "立体声采集可用，麦克风模式=$micMode（自动模式将按信号质量动态选择）")
                     }
                 } else {
                     stereoProbe.release()
@@ -219,6 +234,7 @@ class EnhancedAudioManager(private val context: Context) {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "双麦探测异常，回退单声道: ${e.message}")
+                stereoAvailable = false
                 useStereoArray = false
             }
         } else {
@@ -235,6 +251,7 @@ class EnhancedAudioManager(private val context: Context) {
         if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
             // 立体声创建失败时最后兜底回退单声道
             Log.w(TAG, "阵列录音器创建失败，回退单声道")
+            stereoAvailable = false
             useStereoArray = false
             activeChannelConfig = CHANNELS
             activeFrameSize = FRAME_SIZE
@@ -328,6 +345,56 @@ class EnhancedAudioManager(private val context: Context) {
     }
 
     /**
+     * 决策本帧是否走阵列合并。
+     * AUTO 模式按两路峰值与相关性判断，连续 N 帧同向才切换，避免来回抖动。
+     * @param quality 当前帧质量；null 表示刚开始录音、尚无采样数据。
+     */
+    private fun resolveUseArray(quality: StereoArrayProcessor.FrameQuality?): Boolean {
+        if (!stereoAvailable) return false
+        val result = when (micMode) {
+            MicMode.ARRAY -> true
+            MicMode.MONO -> false
+            MicMode.AUTO -> {
+                if (quality == null) {
+                    autoUseArray
+                } else {
+                    // 两路都有明显信号且高度相关 → 相干叠加有效；否则取能量更高的一路
+                    val wantArray = quality.leftPeak >= AUTO_MIN_PEAK &&
+                            quality.rightPeak >= AUTO_MIN_PEAK &&
+                            quality.correlation >= AUTO_CORR_THRESHOLD
+                    if (wantArray == autoUseArray) {
+                        switchVotes = 0
+                    } else {
+                        switchVotes++
+                        if (switchVotes >= AUTO_SWITCH_FRAMES) {
+                            Log.d(TAG, "自动切换麦克风: ${if (autoUseArray) "阵列" else "单路"} -> " +
+                                    "${if (wantArray) "阵列" else "单路"} " +
+                                    "L=${quality.leftPeak} R=${quality.rightPeak} " +
+                                    "corr=${String.format("%.2f", quality.correlation)}")
+                            autoUseArray = wantArray
+                            switchVotes = 0
+                        }
+                    }
+                    autoUseArray
+                }
+            }
+        }
+        useStereoArray = result
+        return result
+    }
+
+    /** 切换麦克风模式（持久生效，正在录音时下一帧立即生效）。 */
+    fun setMicMode(mode: MicMode) {
+        micMode = mode
+        audioSettings.micMode = mode
+        switchVotes = 0
+        if (mode != MicMode.AUTO) {
+            autoUseArray = mode == MicMode.ARRAY
+        }
+        Log.d(TAG, "麦克风模式已设为 ${mode.label}")
+    }
+
+    /**
      * 开始录音
      */
     fun startRecording() {
@@ -340,8 +407,13 @@ class EnhancedAudioManager(private val context: Context) {
                 }
                 record.startRecording()
                 isRecording = true
+                // 每轮录音开始时刷新设置，设置页/语音改完模式下一轮立即生效
+                micMode = audioSettings.micMode
                 stereoArrayProcessor?.reset()
-                Log.d(TAG, "开始录音 dualMic=$useStereoArray")
+                autoUseArray = stereoAvailable && micMode != MicMode.MONO
+                switchVotes = 0
+                useStereoArray = resolveUseArray(null)
+                Log.d(TAG, "开始录音 mode=${micMode.label} stereoAvailable=$stereoAvailable useArray=$useStereoArray")
 
                 scope.launch {
                     val buffer = ByteArray(activeFrameSize)
@@ -349,11 +421,26 @@ class EnhancedAudioManager(private val context: Context) {
                     var windowPeak = 0
                     var windowNonZero = 0
                     while (isRecording) {
+                        // 每帧读取一次（SharedPreferences 内存缓存，开销可忽略），
+                        // 这样设置页或语音指令改模式后无需重启录音即可生效
+                        micMode = audioSettings.micMode
                         val bytesRead = record.read(buffer, 0, buffer.size)
                         if (bytesRead > 0) {
-                            // 双麦阵列：先把立体声合并为单声道，后续统计/编码只看合并结果
-                            val pcm = if (useStereoArray && bytesRead >= 4) {
-                                stereoArrayProcessor?.process(buffer.copyOf(bytesRead)) ?: buffer.copyOf(bytesRead)
+                            // 双麦：按当前模式决定阵列合并 / 单路拾音，输出始终为单声道 16kHz
+                            val pcm = if (stereoAvailable && bytesRead >= FRAME_SIZE * 2) {
+                                val stereo = buffer.copyOf(bytesRead)
+                                val processor = stereoArrayProcessor
+                                if (processor == null) {
+                                    stereo
+                                } else {
+                                    val quality = processor.analyze(stereo)
+                                    val arrayNow = resolveUseArray(quality)
+                                    if (arrayNow) processor.process(stereo)
+                                    else processor.extractChannel(
+                                        stereo,
+                                        quality.leftPeak >= quality.rightPeak
+                                    )
+                                }
                             } else {
                                 buffer.copyOf(bytesRead)
                             }
