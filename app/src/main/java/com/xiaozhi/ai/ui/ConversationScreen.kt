@@ -56,7 +56,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -364,7 +366,7 @@ private fun TopBar(
  */
 @Composable
 private fun TopBarClock(modifier: Modifier = Modifier) {
-    var now by remember { mutableStateOf(java.util.Calendar.getInstance()) }
+    var now: java.util.Calendar by remember { mutableStateOf(java.util.Calendar.getInstance()) }
     LaunchedEffect(Unit) {
         while (true) {
             kotlinx.coroutines.delay(1000)
