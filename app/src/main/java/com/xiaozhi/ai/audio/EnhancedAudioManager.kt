@@ -47,9 +47,16 @@ class EnhancedAudioManager(private val context: Context) {
         private const val AUTO_MIN_PEAK = 120        // 单路峰值门限，滤掉静音/底噪
         private const val AUTO_CORR_THRESHOLD = 0.25f // 相关越高越可能是同一声源，阵列增益越有效
         private const val AUTO_SWITCH_FRAMES = 12    // 连续 12 帧(约 0.72s)同向才切换，防止来回抖动
+        // 本机已验证：MIC 音源读到全零，只有 VOICE_COMMUNICATION 是真麦克风
+        private val PREFERRED_SOURCE = MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        private const val MIN_VALID_PEAK = 60      // 音源探测有效信号门限
+        private const val MIN_STEREO_PEAK = 120    // 立体声探测有效信号门限
+        private const val MAX_SILENT_FRAMES = 120  // 连续静音帧阈值(约 7.2s)触发自愈
     }
 
+    @Volatile
     private var audioRecord: AudioRecord? = null
+    @Volatile
     private var isRecording = false
     private var isPlayingState = false
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -111,8 +118,13 @@ class EnhancedAudioManager(private val context: Context) {
     /**
      * 设置录音器
      */
+    /**
+     * 设置录音器。
+     * forceSafe=true 时跳过一切探测，直接用「单声道 + VOICE_COMMUNICATION」安全路径，
+     * 用于运行时检测到静音 / audio server 崩溃后的自动恢复。
+     */
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    private fun setupAudioRecord() {
+    private fun setupAudioRecord(forceSafe: Boolean = false) {
         if (!checkPermissions()) {
             throw SecurityException("缺少录音权限")
         }
@@ -122,123 +134,152 @@ class EnhancedAudioManager(private val context: Context) {
             throw IllegalStateException("设备不支持 16kHz 单声道录音")
         }
 
-        // AIR1201-D01 是 Rokid 语音方案定制机。原厂语音前端被禁用后，
-        // Android 标准录音路径可能读到全零 PCM（表现为上行全是 8 字节静音帧）。
-        // 这里静默探测各个可用音源，选出真正有信号的一路；全程不播放任何声音。
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.DEFAULT,
-            MediaRecorder.AudioSource.CAMCORDER
-        )
-        var lastException: Exception? = null
-        var selectedSource = MediaRecorder.AudioSource.MIC
-        var bestPeak = 0
-        for (source in sources) {
-            try {
-                val probe = AudioRecord(
-                    source,
-                    RECORD_SAMPLE_RATE,
-                    CHANNELS,
-                    AUDIO_FORMAT,
-                    maxOf(bufferSize * 2, FRAME_SIZE * 2)
-                )
-                if (probe.state != AudioRecord.STATE_INITIALIZED) {
-                    Log.w(TAG, "音源 $source 初始化失败，跳过")
-                    probe.release()
-                    continue
-                }
-                probe.startRecording()
-                val scratch = ByteArray(FRAME_SIZE)
-                var peak = 0
-                var nonZero = 0
-                repeat(4) {
-                    val n = probe.read(scratch, 0, scratch.size)
-                    if (n > 0) {
-                        var i = 0
-                        while (i + 1 < n) {
-                            val sample = ((scratch[i].toInt() and 0xFF) or
-                                    (scratch[i + 1].toInt() shl 8)).toShort().toInt()
-                            if (sample != 0) nonZero++
-                            val amplitude = kotlin.math.abs(sample)
-                            if (amplitude > peak) peak = amplitude
-                            i += 2
-                        }
-                    }
-                }
-                try {
-                    probe.stop()
-                } catch (_: Exception) {
-                    // 部分音源可能未真正进入录音状态，忽略即可
-                }
-                probe.release()
-                Log.d(TAG, "音源探测 source=$source nonZero=$nonZero peak=$peak")
-                if (nonZero > 0 && peak > bestPeak) {
-                    bestPeak = peak
-                    selectedSource = source
-                }
-            } catch (e: Exception) {
-                lastException = e
-                Log.w(TAG, "音源 $source 探测异常: ${e.message}")
-            }
+        // 重建时先释放旧音效与录音器，避免 HAL 侧残留
+        acousticEchoCanceler?.release(); acousticEchoCanceler = null
+        noiseSuppressor?.release(); noiseSuppressor = null
+        automaticGainControl?.release(); automaticGainControl = null
+        audioRecord?.let { old ->
+            try { if (old.recordingState == AudioRecord.RECORDSTATE_RECORDING) old.stop() } catch (_: Exception) {}
+            try { old.release() } catch (_: Exception) {}
         }
-        if (bestPeak == 0) {
-            Log.e(TAG, "所有音源均采集到静音(全零 PCM)，属于系统音频路由问题，需重启设备")
-        }
-        Log.d(TAG, "选用音源=$selectedSource peak=$bestPeak")
+        audioRecord = null
 
-        // 双麦克风阵列：在最佳音源上尝试立体声采集。
-        // 只有当左右声道都确实采到不同信号时才启用波束成形；
-        // 否则静默回退到已验证可用的单声道，绝不破坏现有收音能力。
-        val stereoBufferSize = AudioRecord.getMinBufferSize(
-            RECORD_SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AUDIO_FORMAT
-        )
-        if (stereoBufferSize > 0) {
-            try {
-                val stereoProbe = AudioRecord(
-                    selectedSource,
-                    RECORD_SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_STEREO,
-                    AUDIO_FORMAT,
-                    maxOf(stereoBufferSize * 2, FRAME_SIZE * 4)
-                )
-                if (stereoProbe.state == AudioRecord.STATE_INITIALIZED) {
-                    stereoProbe.startRecording()
-                    val scratch = ByteArray(FRAME_SIZE * 2)
-                    val probeProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
-                    var probeResult = StereoArrayProcessor.ProbeResult(false, 0, 0, 0f)
-                    repeat(6) {
-                        val n = stereoProbe.read(scratch, 0, scratch.size)
-                        if (n >= 4) {
-                            probeResult = probeProcessor.probeStereo(scratch.copyOf(n))
+        var lastException: Exception? = null
+        var selectedSource = PREFERRED_SOURCE
+        var bestPeak = 0
+        stereoAvailable = false
+        useStereoArray = false
+        activeChannelConfig = CHANNELS
+        activeFrameSize = FRAME_SIZE
+        stereoArrayProcessor = null
+
+        if (forceSafe) {
+            Log.w(TAG, "安全录音路径: 单声道 + 音源 $PREFERRED_SOURCE（跳过探测）")
+        } else {
+            // 静默探测各音源（全程不播放任何声音），选出真正有信号的一路。
+            val sources = intArrayOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.DEFAULT,
+                MediaRecorder.AudioSource.CAMCORDER
+            )
+            for (source in sources) {
+                try {
+                    val probe = AudioRecord(
+                        source,
+                        RECORD_SAMPLE_RATE,
+                        CHANNELS,
+                        AUDIO_FORMAT,
+                        maxOf(bufferSize * 2, FRAME_SIZE * 2)
+                    )
+                    if (probe.state != AudioRecord.STATE_INITIALIZED) {
+                        Log.w(TAG, "音源 $source 初始化失败，跳过")
+                        probe.release()
+                        continue
+                    }
+                    probe.startRecording()
+                    val scratch = ByteArray(FRAME_SIZE)
+                    var peak = 0
+                    var nonZero = 0
+                    repeat(4) {
+                        val n = probe.read(scratch, 0, scratch.size)
+                        if (n > 0) {
+                            var i = 0
+                            while (i + 1 < n) {
+                                val sample = ((scratch[i].toInt() and 0xFF) or
+                                        (scratch[i + 1].toInt() shl 8)).toShort().toInt()
+                                if (sample != 0) nonZero++
+                                val amplitude = kotlin.math.abs(sample)
+                                if (amplitude > peak) peak = amplitude
+                                i += 2
+                            }
                         }
                     }
-                    try { stereoProbe.stop() } catch (_: Exception) {}
-                    stereoProbe.release()
-                    Log.d(TAG, "双麦探测: valid=${probeResult.stereoValid} " +
-                            "L=${probeResult.leftPeak} R=${probeResult.rightPeak} " +
-                            "corr=${String.format("%.3f", probeResult.correlation)}")
-                    if (probeResult.stereoValid) {
-                        // 立体声通道可用即固定按立体声采集；阵列/单路的取舍交给运行时模式决策，
-                        // 这样 AUTO 切换无需重建 AudioRecord，零延迟。
-                        stereoAvailable = true
-                        activeChannelConfig = AudioFormat.CHANNEL_IN_STEREO
-                        activeFrameSize = FRAME_SIZE * 2
-                        stereoArrayProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
-                        Log.d(TAG, "立体声采集可用，麦克风模式=$micMode（自动模式将按信号质量动态选择）")
+                    try { probe.stop() } catch (_: Exception) {}
+                    probe.release()
+                    Log.d(TAG, "音源探测 source=$source nonZero=$nonZero peak=$peak")
+                    // 严格大于：同峰值时优先排在首位的 VOICE_COMMUNICATION
+                    if (nonZero > 0 && peak > bestPeak) {
+                        bestPeak = peak
+                        selectedSource = source
                     }
-                } else {
-                    stereoProbe.release()
-                    Log.w(TAG, "立体声 AudioRecord 初始化失败，回退单声道")
+                } catch (e: Exception) {
+                    lastException = e
+                    Log.w(TAG, "音源 $source 探测异常: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "双麦探测异常，回退单声道: ${e.message}")
-                stereoAvailable = false
-                useStereoArray = false
             }
-        } else {
-            Log.w(TAG, "设备不支持 16kHz 立体声采集，回退单麦克风")
+            // 环境安静或 audio server 刚重启时探测结果不可靠。
+            // 没有任何音源达到有效门限就强制回退到已验证的 VOICE_COMMUNICATION，
+            // 绝不留在默认 MIC（本机 MIC 读到全零，会导致上行静音）。
+            if (bestPeak < MIN_VALID_PEAK) {
+                if (bestPeak == 0) {
+                    Log.e(TAG, "所有音源均采集到静音(全零 PCM)，回退已验证音源")
+                }
+                Log.w(TAG, "音源探测信号过弱(bestPeak=$bestPeak)，回退音源 $PREFERRED_SOURCE")
+                selectedSource = PREFERRED_SOURCE
+            }
+            Log.d(TAG, "选用音源=$selectedSource peak=$bestPeak")
+        }
+
+        // 立体声采集只在「音源确有有效信号 + 非单麦模式 + 两路都足够强」时启用。
+        // MTK 平台 PcmMerge 在无声/异常状态下会持续 read fail(-22)，
+        // 此时若强行开 2ch，上行会全部静音。
+        if (!forceSafe && bestPeak >= MIN_VALID_PEAK && micMode != MicMode.MONO) {
+            val stereoBufferSize = AudioRecord.getMinBufferSize(
+                RECORD_SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AUDIO_FORMAT
+            )
+            if (stereoBufferSize > 0) {
+                try {
+                    val stereoProbe = AudioRecord(
+                        selectedSource,
+                        RECORD_SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_STEREO,
+                        AUDIO_FORMAT,
+                        maxOf(stereoBufferSize * 2, FRAME_SIZE * 4)
+                    )
+                    if (stereoProbe.state == AudioRecord.STATE_INITIALIZED) {
+                        stereoProbe.startRecording()
+                        val scratch = ByteArray(FRAME_SIZE * 2)
+                        val probeProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
+                        var probeResult = StereoArrayProcessor.ProbeResult(false, 0, 0, 0f)
+                        repeat(6) {
+                            val n = stereoProbe.read(scratch, 0, scratch.size)
+                            if (n >= 4) {
+                                probeResult = probeProcessor.probeStereo(scratch.copyOf(n))
+                            }
+                        }
+                        try { stereoProbe.stop() } catch (_: Exception) {}
+                        stereoProbe.release()
+                        Log.d(TAG, "双麦探测: valid=${probeResult.stereoValid} " +
+                                "L=${probeResult.leftPeak} R=${probeResult.rightPeak} " +
+                                "corr=${String.format("%.3f", probeResult.correlation)}")
+                        if (probeResult.stereoValid &&
+                            probeResult.leftPeak >= MIN_STEREO_PEAK &&
+                            probeResult.rightPeak >= MIN_STEREO_PEAK
+                        ) {
+                            stereoAvailable = true
+                            activeChannelConfig = AudioFormat.CHANNEL_IN_STEREO
+                            activeFrameSize = FRAME_SIZE * 2
+                            stereoArrayProcessor = StereoArrayProcessor(RECORD_SAMPLE_RATE)
+                            Log.d(TAG, "立体声采集可用，麦克风模式=${micMode.label}")
+                        } else {
+                            Log.w(TAG, "双麦信号不足，保持单声道采集")
+                        }
+                    } else {
+                        stereoProbe.release()
+                        Log.w(TAG, "立体声 AudioRecord 初始化失败，保持单声道")
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "双麦探测异常，保持单声道: ${e.message}")
+                    stereoAvailable = false
+                    useStereoArray = false
+                    activeChannelConfig = CHANNELS
+                    activeFrameSize = FRAME_SIZE
+                }
+            }
+        } else if (!forceSafe) {
+            Log.d(TAG, "跳过立体声探测（音源信号弱或单麦模式），使用单声道采集")
         }
 
         audioRecord = AudioRecord(
@@ -249,14 +290,14 @@ class EnhancedAudioManager(private val context: Context) {
             maxOf(bufferSize * 2, activeFrameSize * 2)
         )
         if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-            // 立体声创建失败时最后兜底回退单声道
-            Log.w(TAG, "阵列录音器创建失败，回退单声道")
+            Log.w(TAG, "录音器创建失败，回退单声道安全路径")
+            audioRecord?.release()
             stereoAvailable = false
             useStereoArray = false
             activeChannelConfig = CHANNELS
             activeFrameSize = FRAME_SIZE
             audioRecord = AudioRecord(
-                selectedSource,
+                PREFERRED_SOURCE,
                 RECORD_SAMPLE_RATE,
                 CHANNELS,
                 AUDIO_FORMAT,
@@ -267,7 +308,6 @@ class EnhancedAudioManager(private val context: Context) {
             throw lastException ?: IllegalStateException("无法创建 AudioRecord")
         }
 
-        // 设置 AEC/NS/AGC
         setupAudioEffects()
     }
 
@@ -395,89 +435,129 @@ class EnhancedAudioManager(private val context: Context) {
     }
 
     /**
-     * 开始录音
+     * 开始录音。录音循环持续监测 PCM：
+     * 连续读到静音/错误（audio server 崩溃、HAL PcmMerge 异常、音源选错）时，
+     * 自动重建录音器并降级到「单声道 + VOICE_COMMUNICATION」，无需重启设备或 App。
      */
     fun startRecording() {
         if (isRecording) return
 
-        audioRecord?.let { record ->
+        if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
             try {
-                if (record.state != AudioRecord.STATE_INITIALIZED) {
-                    throw IllegalStateException("AudioRecord 未初始化")
-                }
-                record.startRecording()
-                isRecording = true
-                // 每轮录音开始时刷新设置，设置页/语音改完模式下一轮立即生效
-                micMode = audioSettings.micMode
-                stereoArrayProcessor?.reset()
-                autoUseArray = stereoAvailable && micMode != MicMode.MONO
-                switchVotes = 0
-                useStereoArray = resolveUseArray(null)
-                Log.d(TAG, "开始录音 mode=${micMode.label} stereoAvailable=$stereoAvailable useArray=$useStereoArray")
+                setupAudioRecord()
+            } catch (e: Exception) {
+                Log.e(TAG, "重建 AudioRecord 失败", e)
+                scope.launch { _audioEvents.emit(AudioEvent.Error("录音初始化失败: ${e.message}")) }
+                return
+            }
+        }
 
-                scope.launch {
-                    val buffer = ByteArray(activeFrameSize)
-                    var frameCount = 0
-                    var windowPeak = 0
-                    var windowNonZero = 0
-                    while (isRecording) {
-                        // 每帧读取一次（SharedPreferences 内存缓存，开销可忽略），
-                        // 这样设置页或语音指令改模式后无需重启录音即可生效
-                        micMode = audioSettings.micMode
-                        val bytesRead = record.read(buffer, 0, buffer.size)
-                        if (bytesRead > 0) {
-                            // 双麦：按当前模式决定阵列合并 / 单路拾音，输出始终为单声道 16kHz
-                            val pcm = if (stereoAvailable && bytesRead >= FRAME_SIZE * 2) {
-                                val stereo = buffer.copyOf(bytesRead)
-                                val processor = stereoArrayProcessor
-                                if (processor == null) {
-                                    stereo
-                                } else {
-                                    val quality = processor.analyze(stereo)
-                                    val arrayNow = resolveUseArray(quality)
-                                    if (arrayNow) processor.process(stereo)
-                                    else processor.extractChannel(
-                                        stereo,
-                                        quality.leftPeak >= quality.rightPeak
-                                    )
-                                }
-                            } else {
-                                buffer.copyOf(bytesRead)
-                            }
-                            // 定量诊断：每 50 帧输出一次 PCM 幅度，用于定位静音采集
-                            var i = 0
-                            while (i + 1 < pcm.size) {
-                                val sample = ((pcm[i].toInt() and 0xFF) or
-                                        (pcm[i + 1].toInt() shl 8)).toShort().toInt()
-                                if (sample != 0) windowNonZero++
-                                val amplitude = kotlin.math.abs(sample)
-                                if (amplitude > windowPeak) windowPeak = amplitude
-                                i += 2
-                            }
-                            frameCount++
-                            if (frameCount >= 50) {
-                                Log.d(TAG, "PCM幅度统计(50帧): nonZero=$windowNonZero peak=$windowPeak " +
-                                        "dualMic=$useStereoArray")
-                                frameCount = 0
-                                windowNonZero = 0
-                                windowPeak = 0
-                            }
-                            // 使用真正的Opus编码器（始终单声道 16kHz/60ms）
-                            opusEncoder?.let { encoder ->
-                                val opusData = encoder.encode(pcm)
-                                opusData?.let {
-                                    _audioEvents.emit(AudioEvent.AudioData(it))
-                                }
-                            }
+        try {
+            audioRecord?.startRecording()
+            isRecording = true
+            micMode = audioSettings.micMode
+            stereoArrayProcessor?.reset()
+            autoUseArray = stereoAvailable && micMode != MicMode.MONO
+            switchVotes = 0
+            useStereoArray = resolveUseArray(null)
+            Log.d(TAG, "开始录音 mode=${micMode.label} stereoAvailable=$stereoAvailable useArray=$useStereoArray")
+
+            scope.launch {
+                var buffer = ByteArray(activeFrameSize)
+                var frameCount = 0
+                var windowPeak = 0
+                var windowNonZero = 0
+                var silentFrames = 0
+                while (isRecording) {
+                    val record = audioRecord
+                    if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                        rebuildSafely()
+                        silentFrames = 0
+                        continue
+                    }
+                    if (buffer.size != activeFrameSize) buffer = ByteArray(activeFrameSize)
+                    micMode = audioSettings.micMode
+                    val bytesRead = record.read(buffer, 0, buffer.size)
+                    if (bytesRead <= 0) {
+                        if (bytesRead < 0) Log.w(TAG, "AudioRecord.read 错误=$bytesRead")
+                        silentFrames++
+                        if (silentFrames >= MAX_SILENT_FRAMES) {
+                            Log.w(TAG, "连续 $silentFrames 帧无有效数据，自动重建录音器")
+                            rebuildSafely()
+                            silentFrames = 0
                         }
+                        continue
+                    }
+                    val pcm = if (stereoAvailable && bytesRead >= FRAME_SIZE * 2) {
+                        val stereo = buffer.copyOf(bytesRead)
+                        val processor = stereoArrayProcessor
+                        if (processor == null) {
+                            stereo
+                        } else {
+                            val quality = processor.analyze(stereo)
+                            val arrayNow = resolveUseArray(quality)
+                            if (arrayNow) processor.process(stereo)
+                            else processor.extractChannel(stereo, quality.leftPeak >= quality.rightPeak)
+                        }
+                    } else {
+                        buffer.copyOf(bytesRead)
+                    }
+                    var framePeak = 0
+                    var frameNonZero = 0
+                    var i = 0
+                    while (i + 1 < pcm.size) {
+                        val sample = ((pcm[i].toInt() and 0xFF) or
+                                (pcm[i + 1].toInt() shl 8)).toShort().toInt()
+                        if (sample != 0) { frameNonZero++; windowNonZero++ }
+                        val amplitude = kotlin.math.abs(sample)
+                        if (amplitude > framePeak) framePeak = amplitude
+                        if (amplitude > windowPeak) windowPeak = amplitude
+                        i += 2
+                    }
+                    if (frameNonZero == 0 || framePeak == 0) silentFrames++ else silentFrames = 0
+                    if (silentFrames >= MAX_SILENT_FRAMES) {
+                        Log.w(TAG, "连续 $silentFrames 帧全零 PCM，自动重建录音器（降级单声道）")
+                        rebuildSafely()
+                        silentFrames = 0
+                    }
+                    frameCount++
+                    if (frameCount >= 50) {
+                        Log.d(TAG, "PCM幅度统计(50帧): nonZero=$windowNonZero peak=$windowPeak dualMic=$useStereoArray")
+                        frameCount = 0
+                        windowNonZero = 0
+                        windowPeak = 0
+                    }
+                    opusEncoder?.let { encoder ->
+                        val opusData = encoder.encode(pcm)
+                        opusData?.let { _audioEvents.emit(AudioEvent.AudioData(it)) }
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "录音失败", e)
-                scope.launch {
-                    _audioEvents.emit(AudioEvent.Error("录音失败: ${e.message}"))
-                }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "录音失败", e)
+            isRecording = false
+            scope.launch { _audioEvents.emit(AudioEvent.Error("录音失败: ${e.message}")) }
+        }
+    }
+
+    /** 运行时自愈：强制用单声道 + VOICE_COMMUNICATION 重建录音器并立刻开录。 */
+    private fun rebuildSafely() {
+        if (!isRecording) return
+        try {
+            setupAudioRecord(forceSafe = true)
+            val rec = audioRecord
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                rec.startRecording()
+                stereoArrayProcessor?.reset()
+                autoUseArray = false
+                useStereoArray = false
+                switchVotes = 0
+                Log.d(TAG, "录音器已重建: 单声道 + VOICE_COMMUNICATION")
+            } else {
+                Log.e(TAG, "录音器重建失败，等待下一轮重试")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "录音器重建异常", e)
         }
     }
 
@@ -488,8 +568,14 @@ class EnhancedAudioManager(private val context: Context) {
         if (!isRecording) return
 
         isRecording = false
-        if (audioRecord?.state == AudioRecord.RECORDSTATE_RECORDING) {
-            audioRecord?.stop()
+        // 必须用 recordingState 判断：state 只有 INITIALIZED / UNINITIALIZED，
+        // 旧代码拿 state 与 RECORDSTATE_RECORDING 比较恒为 false，从未真正 stop 过。
+        try {
+            if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                audioRecord?.stop()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "停止录音异常: ${e.message}")
         }
         Log.d(TAG, "停止录音")
     }
