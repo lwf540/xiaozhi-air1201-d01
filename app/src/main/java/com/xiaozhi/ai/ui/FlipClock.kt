@@ -1,8 +1,6 @@
 package com.xiaozhi.ai.ui
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -132,10 +130,18 @@ fun FlipClock(
 
 @Composable
 private fun FlipDigit(char: Char, bg: Color, fg: Color, compact: Boolean) {
-    val rotation = remember { Animatable(0f) }
+    // 同样用显式 Compose State 驱动，避免 Animatable.value 在绘制阶段不触发刷新
+    var rotation by remember { mutableStateOf(0f) }
     LaunchedEffect(char) {
-        rotation.snapTo(-90f)
-        rotation.animateTo(0f, animationSpec = tween(220, easing = FastOutSlowInEasing))
+        val start = android.os.SystemClock.elapsedRealtime()
+        while (true) {
+            val elapsed = android.os.SystemClock.elapsedRealtime() - start
+            val p = (elapsed.toFloat() / 220f).coerceIn(0f, 1f)
+            rotation = -90f * (1f - FastOutSlowInEasing.transform(p))
+            if (p >= 1f) break
+            kotlinx.coroutines.delay(16L)
+        }
+        rotation = 0f
     }
     val w = if (compact) 28.dp else 52.dp
     val h = if (compact) 40.dp else 76.dp
@@ -145,7 +151,7 @@ private fun FlipDigit(char: Char, bg: Color, fg: Color, compact: Boolean) {
             .padding(horizontal = 1.dp)
             .clip(RoundedCornerShape(if (compact) 4.dp else 8.dp))
             .background(bg)
-            .graphicsLayer { rotationX = rotation.value },
+            .graphicsLayer { rotationX = rotation },
         contentAlignment = Alignment.Center
     ) {
         Text(

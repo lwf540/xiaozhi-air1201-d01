@@ -102,17 +102,28 @@ class HanziStrokeRepository(context: Context) {
         }
     }
 
-    /** 取字符串中首个可动画的汉字字形。 */
-    fun firstGlyph(text: String): Glyph? {
+    /**
+     * 取整句中所有可动画的汉字，按出现顺序去重，最多 limit 个。
+     * ESP32 原固件是把整句汉字排成网格并行书写，而不是只取第一个字。
+     * 字库覆盖 U+3406..U+9FBA，这里只在该范围内查找，跳过标点/表情/假名。
+     */
+    fun glyphsFor(text: String, limit: Int = 6): List<Pair<Char, Glyph>> {
+        val out = ArrayList<Pair<Char, Glyph>>(limit)
+        val seen = HashSet<Int>()
         for (ch in text) {
-            if (ch.isWhitespace() || ch.isASCII()) continue
-            val g = get(ch.code)
-            if (g != null && g.strokes.isNotEmpty()) return g
+            val cp = ch.code
+            if (cp < 0x3400 || cp > 0x9FFF) continue
+            if (!seen.add(cp)) continue
+            val g = get(cp) ?: continue
+            if (g.strokes.isEmpty()) continue
+            out.add(ch to g)
+            if (out.size >= limit) break
         }
-        return null
+        return out
     }
 
-    private fun Char.isASCII(): Boolean = this.code < 0x80
+    /** 取字符串中首个可动画的汉字字形（兼容旧调用）。 */
+    fun firstGlyph(text: String): Glyph? = glyphsFor(text, 1).firstOrNull()?.second
 
     companion object {
         private const val TAG = "HanziStrokeRepo"

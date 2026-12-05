@@ -81,13 +81,17 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     val showClock: StateFlow<Boolean> = _showClock.asStateFlow()
     private var clockDelayJob: Job? = null
 
-    // 汉字笔顺动画：TTS 播完后显示，新提问或点屏收起
-    private val _hanziGlyph = MutableStateFlow<HanziStrokeRepository.Glyph?>(null)
-    val hanziGlyph: StateFlow<HanziStrokeRepository.Glyph?> = _hanziGlyph.asStateFlow()
-    private var pendingGlyph: HanziStrokeRepository.Glyph? = null
+    // 汉字笔顺动画：整轮 TTS 播完后按整句汉字网格并行书写，新提问或点屏收起
+    private val _hanziGlyphs =
+        MutableStateFlow<List<Pair<Char, HanziStrokeRepository.Glyph>>>(emptyList())
+    val hanziGlyphs: StateFlow<List<Pair<Char, HanziStrokeRepository.Glyph>>> =
+        _hanziGlyphs.asStateFlow()
+    // 一轮 TTS 可能分成多句连续下发，先累积整轮文本，stop 时一次性取字，
+    // 避免每句都覆盖首字、动画反复重启。
+    private val ttsTextBuffer = StringBuilder()
 
     fun dismissHanziAnimation() {
-        _hanziGlyph.value = null
+        _hanziGlyphs.value = emptyList()
     }
 
     /** 有对话活动：立即显示对话界面并取消待执行的翻回时钟任务。 */
@@ -423,7 +427,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             content = text
                         ))
                         // 新提问：收起上一轮保留的笔顺动画
-                        _hanziGlyph.value = null
+                        dismissHanziAnimation()
                         // STT结果表示用户说话结束，停止录音
                         audioManager.stopRecording()
                         _state.value = ConversationState.PROCESSING
@@ -455,13 +459,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             val text = json.get("text")?.asString
                             if (!text.isNullOrEmpty()) {
                                 updateAssistantMessage(text)
-                                // 预取第一个可动画的汉字，等 TTS 播完再展示笔顺
-                                pendingGlyph = hanziRepo.firstGlyph(text)
-
-                                // 新的一句开始：收起上一轮保留的笔顺动画
-                                if (_hanziGlyph.value != null) {
-                                    _hanziGlyph.value = null
-                                }
+                                // 累积整轮文本，stop 时一次取全部汉字，避免多句连发时动画反复重启
+                                ttsTextBuffer.append(text)
                             }
                         }
                         "sentence_end" -> {
@@ -477,7 +476,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             }
                         }
                         "start" -> {
-                            // TTS开始播放
+                            // TTS开始播放：开启新一轮文本累积
+                            ttsTextBuffer.clear()
                             _state.value = ConversationState.SPEAKING
                             Log.d(TAG, "开始TTS播放")
                         }
@@ -486,9 +486,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                             audioManager.stopPlaying()
                             Log.d(TAG, "TTS播放结束")
 
-                            // 播完展示预取的汉字笔顺（保留最后一笔直到新提问/点屏）
-                            pendingGlyph?.let { _hanziGlyph.value = it }
-                            pendingGlyph = null
+                            // 整轮播完：把整句汉字排成网格并行书写，写完保留最后一帧
+                            val glyphs = hanziRepo.glyphsFor(ttsTextBuffer.toString())
+                            if (glyphs.isNotEmpty()) {
+                                _hanziGlyphs.value = glyphs
+                                Log.d(TAG, "笔顺动画: ${glyphs.size} 字 (${glyphs.map { it.first }.joinToString("")})")
+                            }
+                            ttsTextBuffer.clear()
                             
                             // 根据模式决定下一步
                             if (isAutoMode) {

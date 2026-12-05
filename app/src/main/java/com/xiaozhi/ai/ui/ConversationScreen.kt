@@ -126,7 +126,7 @@ fun ConversationScreen(
     val activationCode by viewModel.activationCode.collectAsState()
     val showSubtitles by viewModel.showSubtitles.collectAsState()
     val showClock by viewModel.showClock.collectAsState()
-    val hanziGlyph by viewModel.hanziGlyph.collectAsState()
+    val hanziGlyphs by viewModel.hanziGlyphs.collectAsState()
     val messages by viewModel.messages.collectAsState()
 
     LaunchedEffect(permissionsState.allPermissionsGranted) {
@@ -153,10 +153,10 @@ fun ConversationScreen(
         viewModel = viewModel
     )
 
-    // 汉字笔顺动画覆盖层：TTS 播完后展示，点屏收起
-    hanziGlyph?.let { glyph ->
+    // 汉字笔顺动画：整轮 TTS 播完后按整句汉字网格展示，点屏收起
+    if (hanziGlyphs.isNotEmpty()) {
         HanziStrokeAnimation(
-            glyph = glyph,
+            items = hanziGlyphs,
             onDismiss = { viewModel.dismissHanziAnimation() }
         )
     }
