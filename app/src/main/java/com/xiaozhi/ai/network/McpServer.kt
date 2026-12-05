@@ -99,7 +99,7 @@ class McpServer(private val executor: (String, JsonObject) -> String) {
 
     /**
      * 解析服务端 MCP payload，返回需要回复的 payload 字符串。
-     * 通知类消息（notifications/* 或无 id）返回 null，不回复。
+     * 通知类消息（notifications 开头或无 id）返回 null，不回复。
      */
     fun handle(rawPayload: String): String? {
         return try {

@@ -271,7 +271,7 @@ class AlarmReceiver : BroadcastReceiver() {
                     isDaemon = true
                     start()
                 }
-                Log.d(TAG, "MI.pcm 分块响铃开始: ${pcm.size} 字节 / 每块 $chunk 字节")
+                Log.d(TAG, "MI.pcm 分块响铃开始: ${pcm.size} 字节 / 每块 ${960 * 2} 字节")
             } catch (e: Exception) {
                 Log.e(TAG, "MI.pcm 播放失败", e)
                 ringing = false
