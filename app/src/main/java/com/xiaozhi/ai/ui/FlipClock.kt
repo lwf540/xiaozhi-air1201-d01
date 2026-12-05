@@ -28,22 +28,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.xiaozhi.ai.network.SntpClock
 import kotlinx.coroutines.delay
 
 /**
- * 待机翻页时钟：对齐 ESP32 最后一版 flip_clock_view.cc。
+ * 待机翻页时钟：对齐 ESP32 最后一版 flip_clock_view.cc，版式按用户提供的预览图实现。
  *
- * - 6 张 HH MM SS 卡片，银色细边框 0xC9D6E0、卡片 0xBEE7F4、中缝横线、放大数字
- * - 翻页：scaleY 600% -> 40% -> 600%，两段各 150ms，折到边缘时换数字
- * - active=false（隐藏）时不跑动画，只保留数值
- * - 底部 6 个彩色标签：年 / 月 / 日 / 星期 / 温度 / 生肖年
- * - SNTP 未校时显示 "------"，绝不显示误导性的 1970
- * - 时间统一取自 SntpClock（全机唯一对时来源），1Hz 整秒对齐
+ * - 黑色面板 + 银白圆角细边框，内容整体垂直居中
+ * - 6 张 HH MM SS 淡蓝卡片，组内窄缝 / 组间宽缝，无冒号；连续中缝横线贯穿
+ * - 粗斜体大号数字；翻页时 scaleY 1 -> 0.08 -> 1，两段各 150ms，折到边缘换数字
+ * - 隐藏 active=false 时不跑动画，只保留数值
+ * - 底部一条 6 个彩色标签：年 / 月 / 日 / 星期 / 温度 / 生肖年，只显示数值
+ * - SNTP 未校时显示 ------，绝不显示误导性的 1970
+ * - 时间统一取自 SntpClock，1Hz 整秒对齐
+ *
+ * 尺寸完全按可用宽高自适应，不再依赖外部传入的 compact 判断。
  */
 @Composable
 fun FlipClock(
@@ -72,24 +77,24 @@ fun FlipClock(
         )
     } else "------"
 
-    val placeholder = "------"
-    val year = if (synced) "${now.get(java.util.Calendar.YEAR)}年" else placeholder
-    val month = if (synced) "${now.get(java.util.Calendar.MONTH) + 1}月" else placeholder
-    val day = if (synced) "${now.get(java.util.Calendar.DAY_OF_MONTH)}日" else placeholder
-    val week = if (synced) weekdayName(now.get(java.util.Calendar.DAY_OF_WEEK)) else placeholder
-    val zodiac = if (synced) "${chineseZodiac(now.get(java.util.Calendar.YEAR))}年" else placeholder
+    val blank = "------"
+    val year = if (synced) now.get(java.util.Calendar.YEAR).toString() else blank
+    val month = if (synced) (now.get(java.util.Calendar.MONTH) + 1).toString() else blank
+    val day = if (synced) now.get(java.util.Calendar.DAY_OF_MONTH).toString() else blank
+    val week = if (synced) weekdayName(now.get(java.util.Calendar.DAY_OF_WEEK)) else blank
+    val zodiac = if (synced) "${chineseZodiac(now.get(java.util.Calendar.YEAR))}年" else blank
 
-    val bg = Color(0xFF0A0B0E)
-    val frame = Color(0xFFC9D6E0)
-    val card = if (isDaytime) Color(0xFFBEE7F4) else Color(0xFF9FC4D2)
-    val ink = Color(0xFF0E1013)
+    val bg = Color(0xFF08090B)
+    val frame = Color(0xFFE6EEF3)
+    val card = if (isDaytime) Color(0xFFBEE7F4) else Color(0xFFA6CBDA)
+    val ink = Color(0xFF0B0D10)
     val tags = listOf(
-        Tag("年", year, Color(0xFF1C6BE0), Color.White),
-        Tag("月", month, Color(0xFFD23A2E), Color.White),
-        Tag("日", day, Color(0xFFBEE7F4), ink),
-        Tag("星期", week, Color(0xFF12A24A), Color.White),
-        Tag("温度", if (synced) temperature else placeholder, Color(0xFF1C6BE0), Color.White),
-        Tag("生肖年", zodiac, Color(0xFF1C6BE0), Color.White)
+        Tag(year, Color(0xFF1C6BE0), Color.White),
+        Tag(month, Color(0xFFD23A2E), Color.White),
+        Tag(day, card, ink),
+        Tag(week, Color(0xFF12A24A), Color.White),
+        Tag(if (synced) temperature else blank, Color(0xFF1C6BE0), Color.White),
+        Tag(zodiac, Color(0xFF1C6BE0), Color.White)
     )
 
     Box(
@@ -101,68 +106,86 @@ fun FlipClock(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = if (compact) 12.dp else 24.dp, vertical = 8.dp)
+                .padding(if (compact) 12.dp else 16.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .border(2.dp, frame, RoundedCornerShape(20.dp))
+                .padding(horizontal = 22.dp, vertical = 16.dp)
         ) {
-            val gap = if (compact) 6.dp else 12.dp
-            val sepW = if (compact) 8.dp else 14.dp
-            // 6 张卡 + 2 个冒号 = 8 项 / 7 个间隔
-            val rawCardW = (maxWidth - gap * 7 - sepW * 2) / 6
-            val cardW = if (rawCardW < 36.dp) 36.dp else rawCardW
-            val cardH = if (compact) 110.dp else 190.dp
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                    for (i in 0 until 6) {
-                        if (i == 2 || i == 4) {
-                            FlipSeparator(":", frame, compact)
+            val groupGap = 16.dp
+            val digitGap = 6.dp
+            val cardW = ((maxWidth - groupGap * 2 - digitGap * 3) / 6).coerceAtLeast(40.dp)
+            val tagH = (maxHeight * 0.13f).coerceIn(34.dp, 56.dp)
+            val rowGap = (maxHeight * 0.06f).coerceIn(12.dp, 26.dp)
+            val cardH = minOf(cardW * 2.05f, maxHeight - tagH - rowGap - 8.dp)
+                .coerceAtLeast(90.dp)
+            val rowW = cardW * 6 + groupGap * 2 + digitGap * 3
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        for (i in 0 until 6) {
+                            if (i > 0) {
+                                Spacer(
+                                    Modifier.width(
+                                        if (i == 2 || i == 4) groupGap else digitGap
+                                    )
+                                )
+                            }
+                            FlipDigit(
+                                char = digits[i],
+                                active = active,
+                                cardW = cardW,
+                                cardH = cardH,
+                                card = card,
+                                ink = ink
+                            )
                         }
-                        FlipDigit(
-                            char = digits[i],
-                            active = active,
-                            compact = compact,
-                            cardW = cardW,
-                            cardH = cardH,
-                            card = card,
-                            frame = frame,
-                            ink = ink
-                        )
                     }
+                    // 连续中缝横线：贯穿 6 张卡片与卡片间的空隙
+                    Box(
+                        modifier = Modifier
+                            .width(rowW)
+                            .height(2.dp)
+                            .background(ink.copy(alpha = 0.62f))
+                            .align(Alignment.Center)
+                    )
                 }
-                Spacer(Modifier.height(if (compact) 6.dp else 14.dp))
+                Spacer(Modifier.height(rowGap))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    tags.forEach { tag ->
-                        TagChip(tag, compact)
-                    }
+                    tags.forEach { TagChip(it, tagH) }
                 }
             }
         }
     }
 }
 
-private data class Tag(val label: String, val value: String, val bg: Color, val fg: Color)
+private data class Tag(val value: String, val bg: Color, val fg: Color)
 
 @Composable
-private fun TagChip(tag: Tag, compact: Boolean) {
-    Column(
+private fun TagChip(tag: Tag, height: Dp) {
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
+            .height(height)
+            .clip(RoundedCornerShape(12.dp))
             .background(tag.bg)
-            .padding(horizontal = if (compact) 8.dp else 14.dp, vertical = if (compact) 4.dp else 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(horizontal = height * 0.42f),
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = tag.label,
-            color = tag.fg.copy(alpha = 0.8f),
-            fontSize = if (compact) 9.sp else 12.sp,
-            textAlign = TextAlign.Center
-        )
         Text(
             text = tag.value,
             color = tag.fg,
-            fontSize = if (compact) 12.sp else 18.sp,
+            fontSize = (height.value * 0.44f).sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
             textAlign = TextAlign.Center
         )
     }
@@ -172,17 +195,15 @@ private fun TagChip(tag: Tag, compact: Boolean) {
 private fun FlipDigit(
     char: Char,
     active: Boolean,
-    compact: Boolean,
-    cardW: androidx.compose.ui.unit.Dp,
-    cardH: androidx.compose.ui.unit.Dp,
+    cardW: Dp,
+    cardH: Dp,
     card: Color,
-    frame: Color,
     ink: Color
 ) {
-    // 常态缩放：ESP32 kDigitScale=600（LVGL 256=100% -> 234%），
-    // 折叠时压到 kFoldScale=40（约 16%），折到边缘时换数字。
-    val fullScale = 2.34f
-    val foldScale = 0.16f
+    // 数字本身按卡片高度取大字号，常态不再纵向放大；
+    // 翻页时压扁到 8% 再展开，折到边缘时换数字（对齐 ESP32 的两段 150ms 折叠）
+    val fullScale = 1f
+    val foldScale = 0.08f
     var shown by remember { mutableStateOf(char) }
     var foldY by remember { mutableStateOf(fullScale) }
 
@@ -201,43 +222,26 @@ private fun FlipDigit(
     Box(
         modifier = Modifier
             .size(width = cardW, height = cardH)
-            .clip(RoundedCornerShape(if (compact) 5.dp else 10.dp))
-            .background(card)
-            .border(2.dp, frame, RoundedCornerShape(if (compact) 5.dp else 10.dp)),
+            .clip(RoundedCornerShape(14.dp))
+            .background(card),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = shown.toString(),
             color = ink,
-            fontSize = if (compact) 32.sp else 44.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = (cardH.value * 0.74f).sp,
+            lineHeight = (cardH.value * 0.80f).sp,
+            fontStyle = FontStyle.Italic,
+            fontWeight = FontWeight.Black,
+            maxLines = 1,
+            softWrap = false,
             textAlign = TextAlign.Center,
             modifier = Modifier.graphicsLayer {
-                scaleX = fullScale
+                scaleX = 1.10f
                 scaleY = foldY
             }
         )
-        // 中缝横线
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(3.dp)
-                .background(ink.copy(alpha = 0.55f))
-                .align(Alignment.Center)
-        )
     }
-}
-
-@Composable
-private fun FlipSeparator(text: String, color: Color, compact: Boolean) {
-    Text(
-        text = text,
-        color = color,
-        fontSize = if (compact) 22.sp else 34.sp,
-        fontWeight = FontWeight.Bold,
-        modifier = Modifier.width(if (compact) 8.dp else 14.dp),
-        textAlign = TextAlign.Center
-    )
 }
 
 private suspend fun animateScale(from: Float, to: Float, durationMs: Long, update: (Float) -> Unit) {

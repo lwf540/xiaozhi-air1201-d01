@@ -158,15 +158,9 @@ fun ConversationScreen(
                 }
             )
 
-            TopBar(
-                showSubtitles = showSubtitles,
-                onShowSettings = onNavigateToSettings,
-                onToggleSubtitles = { viewModel.toggleSubtitles() },
-                palette = if (isDaytime) DashboardPalette.day() else DashboardPalette.night()
-            )
-
             // 待机翻页时钟是全屏覆盖层；笔顺页显示时禁止盖上来
-            if (showClock && hanziGlyphs.isEmpty()) {
+            val clockVisible = showClock && hanziGlyphs.isEmpty()
+            if (clockVisible) {
                 FlipClock(
                     modifier = Modifier.fillMaxSize(),
                     compact = compact,
@@ -176,6 +170,16 @@ fun ConversationScreen(
                     active = true
                 )
             }
+
+            // 顶部按钮绘制在时钟之上，待机时改为极淡样式：
+            // 既不破坏预览图的纯净版式，也保留设置/字幕入口
+            TopBar(
+                showSubtitles = showSubtitles,
+                onShowSettings = onNavigateToSettings,
+                onToggleSubtitles = { viewModel.toggleSubtitles() },
+                palette = if (isDaytime) DashboardPalette.day() else DashboardPalette.night(),
+                overClock = clockVisible
+            )
 
             // 通知类横幅（闹钟到点等），额外保持 8 秒
             if (!bannerText.isNullOrBlank()) {
@@ -320,8 +324,12 @@ private fun TopBar(
     showSubtitles: Boolean,
     onShowSettings: () -> Unit,
     onToggleSubtitles: () -> Unit,
-    palette: DashboardPalette
+    palette: DashboardPalette,
+    overClock: Boolean
 ) {
+    val iconBg = if (overClock) Color.White.copy(alpha = 0.10f)
+    else palette.centerBg.copy(alpha = 0.85f)
+    val iconTint = if (overClock) Color.White.copy(alpha = 0.42f) else palette.accent
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -332,27 +340,27 @@ private fun TopBar(
         Box(
             modifier = Modifier
                 .size(32.dp)
-                .background(palette.centerBg.copy(alpha = 0.85f), CircleShape)
+                .background(iconBg, CircleShape)
                 .clickable(onClick = onShowSettings),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.Outlined.Settings,
                 contentDescription = "设置",
-                tint = palette.accent,
+                tint = iconTint,
                 modifier = Modifier.size(20.dp)
             )
         }
         Text(
             text = "小智 AI",
-            color = palette.muted,
+            color = if (overClock) Color.Transparent else palette.muted,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium
         )
         Box(
             modifier = Modifier
                 .size(32.dp)
-                .background(palette.centerBg.copy(alpha = 0.85f), CircleShape)
+                .background(iconBg, CircleShape)
                 .clickable(onClick = onToggleSubtitles),
             contentAlignment = Alignment.Center
         ) {
@@ -362,7 +370,8 @@ private fun TopBar(
                     else com.xiaozhi.ai.R.drawable.subtitle_off
                 ),
                 contentDescription = "字幕",
-                tint = if (showSubtitles) palette.accent else palette.muted,
+                tint = if (overClock) iconTint
+                else if (showSubtitles) palette.accent else palette.muted,
                 modifier = Modifier.size(18.dp)
             )
         }
