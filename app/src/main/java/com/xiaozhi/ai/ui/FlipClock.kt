@@ -1,13 +1,16 @@
 package com.xiaozhi.ai.ui
 
-import androidx.compose.animation.core.FastOutSlowInEasing
+import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,59 +32,65 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Locale
+import com.xiaozhi.ai.network.SntpClock
+import kotlinx.coroutines.delay
 
 /**
- * 待机翻页时钟：全屏 HH:MM:SS 折叠翻页动画 + 底部日期/星期/温度/生肖。
- * 横屏 1024x600 下自适应缩放。
+ * 待机翻页时钟：对齐 ESP32 最后一版 flip_clock_view.cc。
  *
- * 注意：时间必须由 Compose State 驱动。此前版本把时间放在普通 Kotlin 类的普通 var 里，
- * LaunchedEffect 里 tick() 改了值却不会触发重组，界面永远停在构造时的 00:00:00。
+ * - 6 张 HH MM SS 卡片，银色细边框 0xC9D6E0、卡片 0xBEE7F4、中缝横线、放大数字
+ * - 翻页：scaleY 600% -> 40% -> 600%，两段各 150ms，折到边缘时换数字
+ * - active=false（隐藏）时不跑动画，只保留数值
+ * - 底部 6 个彩色标签：年 / 月 / 日 / 星期 / 温度 / 生肖年
+ * - SNTP 未校时显示 "------"，绝不显示误导性的 1970
+ * - 时间统一取自 SntpClock（全机唯一对时来源），1Hz 整秒对齐
  */
 @Composable
 fun FlipClock(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
-    temperature: String = "",
-    isDaytime: Boolean = true
+    temperature: String = "--°C",
+    isDaytime: Boolean = true,
+    synced: Boolean = true,
+    active: Boolean = true
 ) {
-    var now by remember { mutableStateOf(Calendar.getInstance()) }
+    var now by remember { mutableStateOf(SntpClock.calendar()) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
         while (true) {
-            now = Calendar.getInstance()
-            // 对齐到整秒边界，避免翻页动画因 delay 抖动出现跳秒/重复秒
-            kotlinx.coroutines.delay(1000L - System.currentTimeMillis() % 1000L)
+            now = SntpClock.calendar()
+            delay(1000L - System.currentTimeMillis() % 1000L)
         }
     }
 
-    val time = "%02d:%02d:%02d".format(
-        now.get(Calendar.HOUR_OF_DAY),
-        now.get(Calendar.MINUTE),
-        now.get(Calendar.SECOND)
-    )
-    val weekday = when (now.get(Calendar.DAY_OF_WEEK)) {
-        Calendar.MONDAY -> "星期一"
-        Calendar.TUESDAY -> "星期二"
-        Calendar.WEDNESDAY -> "星期三"
-        Calendar.THURSDAY -> "星期四"
-        Calendar.FRIDAY -> "星期五"
-        Calendar.SATURDAY -> "星期六"
-        else -> "星期日"
-    }
-    val dateLine = SimpleDateFormat("yyyy年M月d日", Locale.CHINA).format(now.time) + "  " + weekday
-    val subLine = buildString {
-        if (temperature.isNotBlank()) append(temperature).append("  ")
-        append("生肖").append(chineseZodiac(now.get(Calendar.YEAR)))
-    }
+    val digits = if (synced) {
+        "%02d%02d%02d".format(
+            now.get(java.util.Calendar.HOUR_OF_DAY),
+            now.get(java.util.Calendar.MINUTE),
+            now.get(java.util.Calendar.SECOND)
+        )
+    } else "------"
 
-    val bg = if (isDaytime) Color(0xFFF8F9FF) else Color(0xFF121826)
-    val card = if (isDaytime) Color(0xFFFFFFFF) else Color(0xFF1E2638)
-    val mainText = if (isDaytime) Color(0xFF1A2340) else Color(0xFFE8EEFF)
-    val accent = Color(0xFFE53935) // 本机时间红字
-    val subText = if (isDaytime) Color(0xFF6B7280) else Color(0xFF9AA5BD)
+    val placeholder = "------"
+    val year = if (synced) "${now.get(java.util.Calendar.YEAR)}年" else placeholder
+    val month = if (synced) "${now.get(java.util.Calendar.MONTH) + 1}月" else placeholder
+    val day = if (synced) "${now.get(java.util.Calendar.DAY_OF_MONTH)}日" else placeholder
+    val week = if (synced) weekdayName(now.get(java.util.Calendar.DAY_OF_WEEK)) else placeholder
+    val zodiac = if (synced) "${chineseZodiac(now.get(java.util.Calendar.YEAR))}年" else placeholder
+
+    val bg = Color(0xFF0A0B0E)
+    val frame = Color(0xFFC9D6E0)
+    val card = if (isDaytime) Color(0xFFBEE7F4) else Color(0xFF9FC4D2)
+    val ink = Color(0xFF0E1013)
+    val tags = listOf(
+        Tag("年", year, Color(0xFF1C6BE0), Color.White),
+        Tag("月", month, Color(0xFFD23A2E), Color.White),
+        Tag("日", day, Color(0xFFBEE7F4), ink),
+        Tag("星期", week, Color(0xFF12A24A), Color.White),
+        Tag("温度", if (synced) temperature else placeholder, Color(0xFF1C6BE0), Color.White),
+        Tag("生肖年", zodiac, Color(0xFF1C6BE0), Color.White)
+    )
 
     Box(
         modifier = modifier
@@ -89,76 +98,132 @@ fun FlipClock(
             .background(bg),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center
-            ) {
-                FlipDigit(time[0], card, mainText, compact)
-                FlipDigit(time[1], card, mainText, compact)
-                Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
-                FlipSeparator(":", mainText, compact)
-                Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
-                FlipDigit(time[3], card, mainText, compact)
-                FlipDigit(time[4], card, mainText, compact)
-                Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
-                FlipSeparator(":", mainText, compact)
-                Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
-                FlipDigit(time[6], card, accent, compact)
-                FlipDigit(time[7], card, accent, compact)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (compact) 12.dp else 24.dp, vertical = 8.dp)
+        ) {
+            val gap = if (compact) 6.dp else 12.dp
+            val sepW = if (compact) 8.dp else 14.dp
+            // 6 张卡 + 2 个冒号 = 8 项 / 7 个间隔
+            val rawCardW = (maxWidth - gap * 7 - sepW * 2) / 6
+            val cardW = if (rawCardW < 36.dp) 36.dp else rawCardW
+            val cardH = if (compact) 110.dp else 190.dp
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    for (i in 0 until 6) {
+                        if (i == 2 || i == 4) {
+                            FlipSeparator(":", frame, compact)
+                        }
+                        FlipDigit(
+                            char = digits[i],
+                            active = active,
+                            compact = compact,
+                            cardW = cardW,
+                            cardH = cardH,
+                            card = card,
+                            frame = frame,
+                            ink = ink
+                        )
+                    }
+                }
+                Spacer(Modifier.height(if (compact) 6.dp else 14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                ) {
+                    tags.forEach { tag ->
+                        TagChip(tag, compact)
+                    }
+                }
             }
-
-            Spacer(Modifier.height(if (compact) 8.dp else 20.dp))
-
-            Text(
-                text = dateLine,
-                color = mainText,
-                fontSize = if (compact) 14.sp else 20.sp,
-                fontWeight = FontWeight.Medium,
-                textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(if (compact) 2.dp else 6.dp))
-            Text(
-                text = subLine,
-                color = subText,
-                fontSize = if (compact) 12.sp else 16.sp,
-                textAlign = TextAlign.Center
-            )
         }
     }
 }
 
+private data class Tag(val label: String, val value: String, val bg: Color, val fg: Color)
+
 @Composable
-private fun FlipDigit(char: Char, bg: Color, fg: Color, compact: Boolean) {
-    // 同样用显式 Compose State 驱动，避免 Animatable.value 在绘制阶段不触发刷新
-    var rotation by remember { mutableStateOf(0f) }
-    LaunchedEffect(char) {
-        val start = android.os.SystemClock.elapsedRealtime()
-        while (true) {
-            val elapsed = android.os.SystemClock.elapsedRealtime() - start
-            val p = (elapsed.toFloat() / 220f).coerceIn(0f, 1f)
-            rotation = -90f * (1f - FastOutSlowInEasing.transform(p))
-            if (p >= 1f) break
-            kotlinx.coroutines.delay(16L)
-        }
-        rotation = 0f
+private fun TagChip(tag: Tag, compact: Boolean) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(tag.bg)
+            .padding(horizontal = if (compact) 8.dp else 14.dp, vertical = if (compact) 4.dp else 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = tag.label,
+            color = tag.fg.copy(alpha = 0.8f),
+            fontSize = if (compact) 9.sp else 12.sp,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = tag.value,
+            color = tag.fg,
+            fontSize = if (compact) 12.sp else 18.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center
+        )
     }
-    val w = if (compact) 28.dp else 52.dp
-    val h = if (compact) 40.dp else 76.dp
+}
+
+@Composable
+private fun FlipDigit(
+    char: Char,
+    active: Boolean,
+    compact: Boolean,
+    cardW: androidx.compose.ui.unit.Dp,
+    cardH: androidx.compose.ui.unit.Dp,
+    card: Color,
+    frame: Color,
+    ink: Color
+) {
+    // 常态缩放：ESP32 kDigitScale=600（LVGL 256=100% -> 234%），
+    // 折叠时压到 kFoldScale=40（约 16%），折到边缘时换数字。
+    val fullScale = 2.34f
+    val foldScale = 0.16f
+    var shown by remember { mutableStateOf(char) }
+    var foldY by remember { mutableStateOf(fullScale) }
+
+    LaunchedEffect(char, active) {
+        if (!active || shown == char) {
+            shown = char
+            foldY = fullScale
+            return@LaunchedEffect
+        }
+        animateScale(fullScale, foldScale, 150L) { foldY = it }
+        shown = char
+        animateScale(foldScale, fullScale, 150L) { foldY = it }
+        foldY = fullScale
+    }
+
     Box(
         modifier = Modifier
-            .size(width = w, height = h)
-            .padding(horizontal = 1.dp)
-            .clip(RoundedCornerShape(if (compact) 4.dp else 8.dp))
-            .background(bg)
-            .graphicsLayer { rotationX = rotation },
+            .size(width = cardW, height = cardH)
+            .clip(RoundedCornerShape(if (compact) 5.dp else 10.dp))
+            .background(card)
+            .border(2.dp, frame, RoundedCornerShape(if (compact) 5.dp else 10.dp)),
         contentAlignment = Alignment.Center
     ) {
         Text(
-            text = char.toString(),
-            color = fg,
-            fontSize = if (compact) 26.sp else 48.sp,
-            fontWeight = FontWeight.Bold
+            text = shown.toString(),
+            color = ink,
+            fontSize = if (compact) 32.sp else 44.sp,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.graphicsLayer {
+                scaleX = fullScale
+                scaleY = foldY
+            }
+        )
+        // 中缝横线
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(3.dp)
+                .background(ink.copy(alpha = 0.55f))
+                .align(Alignment.Center)
         )
     }
 }
@@ -168,9 +233,32 @@ private fun FlipSeparator(text: String, color: Color, compact: Boolean) {
     Text(
         text = text,
         color = color,
-        fontSize = if (compact) 20.sp else 38.sp,
-        fontWeight = FontWeight.Bold
+        fontSize = if (compact) 22.sp else 34.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.width(if (compact) 8.dp else 14.dp),
+        textAlign = TextAlign.Center
     )
+}
+
+private suspend fun animateScale(from: Float, to: Float, durationMs: Long, update: (Float) -> Unit) {
+    val start = SystemClock.elapsedRealtime()
+    while (true) {
+        val elapsed = SystemClock.elapsedRealtime() - start
+        val p = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
+        update(from + (to - from) * p)
+        if (p >= 1f) break
+        delay(16L)
+    }
+}
+
+private fun weekdayName(dayOfWeek: Int): String = when (dayOfWeek) {
+    java.util.Calendar.MONDAY -> "星期一"
+    java.util.Calendar.TUESDAY -> "星期二"
+    java.util.Calendar.WEDNESDAY -> "星期三"
+    java.util.Calendar.THURSDAY -> "星期四"
+    java.util.Calendar.FRIDAY -> "星期五"
+    java.util.Calendar.SATURDAY -> "星期六"
+    else -> "星期日"
 }
 
 private fun chineseZodiac(year: Int): String {

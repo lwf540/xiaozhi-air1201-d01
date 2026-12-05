@@ -17,6 +17,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.xiaozhi.ai.audio.AlarmEvents
 import com.xiaozhi.ai.audio.AlarmScheduler
 import com.xiaozhi.ai.data.ConfigManager
 import com.xiaozhi.ai.data.DisplaySettings
@@ -52,7 +53,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             val context = LocalContext.current
             val displaySettings = remember { DisplaySettings(context) }
-            val isDay by remember { mutableStateOf(displaySettings.isDaytimeNow()) }
+            // 昼夜主题 10 秒粒度检查：07:00 切浅色、17:30 切深色（ESP32 同策略）
+            var isDay by remember { mutableStateOf(displaySettings.isDaytimeNow()) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    kotlinx.coroutines.delay(10_000L)
+                    isDay = displaySettings.isDaytimeNow()
+                }
+            }
 
             // 亮度持久化：0-100 映射到系统 Window 亮度
             LaunchedEffect(Unit) {
@@ -91,6 +99,19 @@ class MainActivity : ComponentActivity() {
                         while (true) {
                             kotlinx.coroutines.delay(30_000L)
                             if (displaySettings.shouldSleep()) screenAsleep = true
+                        }
+                    }
+
+                    // 闹钟到点自动唤醒屏幕（ESP32 alarm_service.cc Fire() 的同等行为）
+                    val alarmBanner by AlarmEvents.banner.collectAsState()
+                    LaunchedEffect(alarmBanner) {
+                        if (alarmBanner != null) {
+                            displaySettings.wakeUp()
+                            screenAsleep = false
+                            val lp = window.attributes
+                            lp.screenBrightness =
+                                (displaySettings.brightness / 100f).coerceIn(0.01f, 1f)
+                            window.attributes = lp
                         }
                     }
 

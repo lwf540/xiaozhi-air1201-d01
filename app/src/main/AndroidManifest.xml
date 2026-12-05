@@ -5,6 +5,15 @@
     <!-- 网络权限 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- WiFi 全信道扫描 / 状态上报（Android 8 要求位置权限才能读到 scanResults） -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+
+    <!-- 断电重启后恢复闹钟调度与 SNTP/天气轮询 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     
     <!-- 音频权限 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -52,6 +61,16 @@
             <intent-filter>
                 <action android:name="com.xiaozhi.ai.ALARM_FIRE" />
                 <action android:name="com.xiaozhi.ai.ALARM_STOP" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 断电重启：补响 10 分钟内的一次性闹钟、恢复所有重复闹钟 -->
+        <receiver
+            android:name=".audio.AlarmBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
     </application>

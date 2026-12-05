@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -63,7 +64,12 @@ class WebSocketManager(private val context: Context) {
     private var lastDeviceId: String? = null
     private var lastToken: String? = null
 
-    private val _events = MutableSharedFlow<WebSocketEvent>(replay = 1)
+    // 缓冲队列：连续 emit（TextMessage + MCPMessage、音频帧）时不会因为
+    // replay=1 且无缓冲而互相覆盖，避免丢掉 MCP 工具调用或状态事件。
+    private val _events = MutableSharedFlow<WebSocketEvent>(
+        replay = 1,
+        extraBufferCapacity = 64
+    )
     val events: SharedFlow<WebSocketEvent> = _events
 
     private val client = OkHttpClient.Builder()
@@ -123,6 +129,19 @@ class WebSocketManager(private val context: Context) {
                 scope.launch {
                     handleTextMessage(text)
                     _events.emit(WebSocketEvent.TextMessage(text))
+                    // MCP：服务端发来 {"type":"mcp","payload":{jsonrpc...}}，
+                    // 把 payload 单独投递给 ViewModel 的 McpServer 处理。
+                    try {
+                        val obj = gson.fromJson(text, JsonObject::class.java)
+                        if (obj.get("type")?.asString == "mcp") {
+                            val payload = obj.getAsJsonObject("payload")
+                            if (payload != null) {
+                                _events.emit(WebSocketEvent.MCPMessage(payload.toString()))
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "MCP 消息提取失败", e)
+                    }
                 }
             }
 
@@ -288,6 +307,11 @@ class WebSocketManager(private val context: Context) {
             addProperty("type", "hello")
             addProperty("version", 1)
             addProperty("transport", "websocket")
+            // 声明 MCP 能力：服务端只有在 features.mcp=true 时才会下发
+            // tools/list 与 tools/call（self.hanzi.show / self.alarm.*）。
+            add("features", JsonObject().apply {
+                addProperty("mcp", true)
+            })
             add("audio_params", JsonObject().apply {
                 addProperty("format", "opus")
                 addProperty("sample_rate", 16000)
@@ -367,6 +391,24 @@ class WebSocketManager(private val context: Context) {
         } else {
             Log.w(TAG, "WebSocket未连接，无法发送消息")
         }
+    }
+
+    /**
+     * 发送 MCP 回复：{"session_id":...,"type":"mcp","payload":{...}}
+     * payload 必须是 JSON 对象字符串（由 McpServer.handle 生成）。
+     */
+    fun sendMcpMessage(payloadJson: String) {
+        val message = JsonObject().apply {
+            sessionId?.let { addProperty("session_id", it) }
+            addProperty("type", "mcp")
+            try {
+                add("payload", JsonParser.parseString(payloadJson))
+            } catch (e: Exception) {
+                Log.e(TAG, "MCP payload 不是合法 JSON: $payloadJson")
+                return
+            }
+        }
+        sendTextMessage(gson.toJson(message))
     }
 
     /**

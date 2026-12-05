@@ -2,6 +2,7 @@ package com.xiaozhi.ai.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.xiaozhi.ai.network.SntpClock
 import java.util.Calendar
 
 /**
@@ -32,7 +33,8 @@ class DisplaySettings(context: Context) {
      * 自动昼夜主题：7:00~17:30 浅色，其余深色。
      */
     fun isDaytimeNow(): Boolean {
-        val cal = Calendar.getInstance()
+        // 统一走 SNTP（全机唯一对时来源，固定 Asia/Shanghai），避免系统时区/本地时钟不一致
+        val cal: Calendar = SntpClock.calendar()
         val minutes = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
         return minutes in (7 * 60)..(17 * 60 + 30)
     }

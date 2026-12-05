@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -34,21 +36,26 @@ import com.xiaozhi.ai.data.HanziStrokeRepository
 import kotlin.math.sqrt
 
 /**
- * 汉字笔顺动画覆盖层。
+ * 汉字笔顺页：严格对齐 ESP32 最后一版 hanzi_view.cc。
  *
- * 对齐 ESP32 原固件 hanzi_view.cc 的行为：整句汉字一次排成网格、并行动画，
- * 写完保留最后一帧直到新提问或点屏收起；而不是只写第一个字、盖一层全黑遮罩。
- * 笔画按等距重采样，保证书写匀速；单点笔画（丶等）画圆点，不再被跳过。
+ * - 数据源是 MCP 工具 self.hanzi.show(text) 传入的**目标字**，不是 TTS 回答文本
+ * - 最多 9 字；1 字大格 / 2-4 字 2 列 / 5-9 字 3 列；所有字并行书写
+ * - 米字格：纸色 0xF6F1E3、7px 实/7px 虚的十字+对角、墨色 0x22201D
+ * - 40ms tick（25Hz）、每笔 420ms（下限 120ms）、笔画按等距重采样匀速落笔
+ * - 写完保留最后一帧；只有点屏或真实新用户消息才收起
+ * - embedded=true 时只占中栏，左右两栏仪表与对话气泡仍然可见（不是全屏遮罩）
  */
 @Composable
 fun HanziStrokeAnimation(
     items: List<Pair<Char, HanziStrokeRepository.Glyph>>,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    embedded: Boolean = true
 ) {
-    // 每个字：字符 + 等距重采样后的笔画列表
+    // 每个字：字符 + 等距重采样后的笔画列表（归一化坐标下 5px 步长，
+    // 与 ESP32 的 3px 观感一致，同时控制移动端的每帧绘制点数）
     val prepared = remember(items) {
-        items.map { (ch, glyph) -> ch to glyph.strokes.map { resampleStroke(it, 0.008f) } }
+        items.map { (ch, glyph) -> ch to glyph.strokes.map { resampleStroke(it, 0.005f) } }
     }
     val boundsList = remember(items) {
         items.map { it.second.bounds ?: floatArrayOf(0f, 0f, 1f, 1f) }
@@ -56,58 +63,78 @@ fun HanziStrokeAnimation(
     val maxStrokes = remember(prepared) {
         prepared.maxOfOrNull { it.second.size }?.coerceAtLeast(1) ?: 1
     }
+    val strokeMs = 420f
+    val totalMs = maxStrokes * strokeMs
 
-    // 用显式 Compose State 驱动：Animatable.value 在 composition 里读取不会可靠触发重组
-    var progress by remember(items) { mutableStateOf(0f) }
+    // 显式 Compose State 驱动（Animatable.value 在 composition 里读取不会可靠重组）
+    var elapsedMs by remember(items) { mutableStateOf(0f) }
     LaunchedEffect(items) {
-        val durationMs = (maxStrokes * 420).coerceIn(900, 6000)
         val start = android.os.SystemClock.elapsedRealtime()
         while (true) {
-            val elapsed = android.os.SystemClock.elapsedRealtime() - start
-            val p = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
-            progress = p
-            if (p >= 1f) break
-            kotlinx.coroutines.delay(16L)
+            val elapsed = (android.os.SystemClock.elapsedRealtime() - start).toFloat()
+            elapsedMs = elapsed.coerceAtMost(totalMs)
+            if (elapsed >= totalMs) break
+            kotlinx.coroutines.delay(40L) // kTickMs = 40 (25Hz)
         }
-        // 动画结束后 progress 保持 1f，保留最后一帧，不复位
+        // 结束时不复位，保留最后一帧
     }
+
+    val paper = Color(0xFFF6F1E3)
+    val ink = Color(0xFF22201D)
+    val hint = Color(0xFF8A7A5C)
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            // 轻遮罩：不再用全黑挡住对话/时钟，但点任意处仍可收起
-            .background(Color(0x44000000))
+            .background(paper)
+            .clip(RoundedCornerShape(if (embedded) 12.dp else 20.dp))
             .clickable(onClick = onDismiss),
         contentAlignment = Alignment.Center
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
-                .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xFFFBF7EC))
-                .padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .fillMaxSize()
+                .padding(if (embedded) 10.dp else 16.dp)
         ) {
-            val rows = prepared.chunked(4)
-            rows.forEachIndexed { rowIndex, rowItems ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    rowItems.forEachIndexed { colIndex, (_, strokes) ->
-                        val index = rowIndex * 4 + colIndex
-                        GlyphCell(
-                            strokes = strokes,
-                            bounds = boundsList[index],
-                            progress = progress
-                        )
-                    }
-                }
-                if (rowIndex < rows.size - 1) Spacer(Modifier.height(10.dp))
+            val count = prepared.size
+            val cols = when {
+                count <= 1 -> 1
+                count <= 4 -> 2
+                else -> 3
             }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "汉字笔顺 · 轻点任意处收起",
-                color = Color(0xFF8A7A5C),
-                fontSize = 12.sp,
-                textAlign = TextAlign.Center
-            )
+            val rows = (count + cols - 1) / cols
+            val gap = if (embedded) 8.dp else 10.dp
+            val hintHeight = 22.dp
+            val cellByWidth = (maxWidth - gap * (cols - 1)) / cols
+            val cellByHeight = (maxHeight - hintHeight - gap * (rows - 1)) / rows
+            val smaller = if (cellByWidth < cellByHeight) cellByWidth else cellByHeight
+            val cell = if (smaller < 48.dp) 48.dp else smaller
+
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                val rowsData = prepared.chunked(cols)
+                rowsData.forEachIndexed { rowIndex, rowItems ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                        rowItems.forEachIndexed { colIndex, pair ->
+                            val index = rowIndex * cols + colIndex
+                            GlyphCell(
+                                strokes = pair.second,
+                                bounds = boundsList[index],
+                                drawnStrokes = elapsedMs / strokeMs,
+                                cellSize = cell,
+                                ink = ink
+                            )
+                        }
+                    }
+                    if (rowIndex < rowsData.size - 1) Spacer(Modifier.height(gap))
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "汉字笔顺 · 轻点任意处收起",
+                    color = hint,
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }
@@ -116,40 +143,41 @@ fun HanziStrokeAnimation(
 private fun GlyphCell(
     strokes: List<List<Pair<Float, Float>>>,
     bounds: FloatArray,
-    progress: Float
+    drawnStrokes: Float,
+    cellSize: androidx.compose.ui.unit.Dp,
+    ink: Color
 ) {
-    Canvas(modifier = Modifier.size(110.dp)) {
+    Canvas(modifier = Modifier.size(cellSize)) {
         val side = size.minDimension
         val pad = side * 0.08f
         val inner = side - pad * 2
 
-        // 米字格
-        drawRect(color = Color(0x55B08040), style = Stroke(width = 2f))
-        val dash = Color(0x33B08040)
-        drawLine(dash, Offset(0f, side / 2), Offset(side, side / 2), 1f)
-        drawLine(dash, Offset(side / 2, 0f), Offset(side / 2, side), 1f)
-        drawLine(dash, Offset(0f, 0f), Offset(side, side), 1f)
-        drawLine(dash, Offset(side, 0f), Offset(0f, side), 1f)
+        // 米字格：外框 + 7px 实/7px 虚的十字与对角
+        val dash = PathEffect.dashPathEffect(floatArrayOf(7f, 7f), 0f)
+        val grid = Color(0xFF9C8A6A)
+        drawRect(color = grid, style = Stroke(width = 2f))
+        drawLine(grid, Offset(0f, side / 2), Offset(side, side / 2), 1.5f, pathEffect = dash)
+        drawLine(grid, Offset(side / 2, 0f), Offset(side / 2, side), 1.5f, pathEffect = dash)
+        drawLine(grid, Offset(0f, 0f), Offset(side, side), 1.5f, pathEffect = dash)
+        drawLine(grid, Offset(side, 0f), Offset(0f, side), 1.5f, pathEffect = dash)
 
-        val bx0 = bounds[0]; val by0 = bounds[1]
+        val bx0 = bounds[0]
+        val by0 = bounds[1]
         val spanX = (bounds[2] - bx0).coerceAtLeast(0.01f)
         val spanY = (bounds[3] - by0).coerceAtLeast(0.01f)
         val scale = inner / maxOf(spanX, spanY)
-        // 按 bounds 居中，避免窄字偏在左上角
         val offX = pad + (inner - spanX * scale) / 2f - bx0 * scale
         val offY = pad + (inner - spanY * scale) / 2f - by0 * scale
         val strokeWidth = side * 0.032f
-        val ink = Color(0xFF1A1A1A)
 
-        val drawn = progress * strokes.size
         for (i in strokes.indices) {
-            val strokeProgress = (drawn - i).coerceIn(0f, 1f)
+            val strokeProgress = (drawnStrokes - i).coerceIn(0f, 1f)
             if (strokeProgress <= 0f) continue
             val pts = strokes[i]
             if (pts.isEmpty()) continue
             val count = (pts.size * strokeProgress).toInt().coerceAtLeast(1)
             if (pts.size == 1 || count == 1) {
-                // 单点笔画：画一个墨点，而不是整笔跳过
+                // 单点笔画（丶等）画墨点，不跳过
                 val (x, y) = pts[0]
                 drawCircle(
                     color = ink,
@@ -176,9 +204,12 @@ private fun resampleStroke(pts: List<Pair<Float, Float>>, step: Float): List<Pai
     out.add(pts[0])
     var sinceLast = 0f
     for (i in 1 until pts.size) {
-        val x0 = pts[i - 1].first; val y0 = pts[i - 1].second
-        val x1 = pts[i].first; val y1 = pts[i].second
-        val dx = x1 - x0; val dy = y1 - y0
+        val x0 = pts[i - 1].first
+        val y0 = pts[i - 1].second
+        val x1 = pts[i].first
+        val y1 = pts[i].second
+        val dx = x1 - x0
+        val dy = y1 - y0
         val dist = sqrt(dx * dx + dy * dy)
         if (dist < 1e-6f) continue
         var t = (step - sinceLast) / dist

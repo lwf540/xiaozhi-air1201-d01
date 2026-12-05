@@ -102,11 +102,38 @@ class HanziStrokeRepository(context: Context) {
         }
     }
 
+    /** MCP 工具 self.hanzi.show 的选字结果：保留顺序、最多 9 字、记录被跳过的字。 */
+    data class Selection(
+        val glyphs: List<Pair<Char, Glyph>>,
+        val skipped: String
+    )
+
     /**
-     * 取整句中所有可动画的汉字，按出现顺序去重，最多 limit 个。
-     * ESP32 原固件是把整句汉字排成网格并行书写，而不是只取第一个字。
-     * 字库覆盖 U+3406..U+9FBA，这里只在该范围内查找，跳过标点/表情/假名。
+     * 对齐 ESP32 HanziView::Show：从**工具传入的目标字**里按出现顺序取字，
+     * 不去重（「人人」就写两个格子）、最多 limit 个，字库没有的字记入 skipped。
+     * 不再从 TTS 回答文本取字——那是「问的字与显示的字不匹配」的根因。
      */
+    fun select(text: String, limit: Int = 9): Selection {
+        val out = ArrayList<Pair<Char, Glyph>>(limit)
+        val skipped = StringBuilder()
+        for (ch in text) {
+            val cp = ch.code
+            if (ch == '\n' || ch == '\r' || ch == ' ' || cp < 0x3400 || cp > 0x9FFF) continue
+            val g = get(cp)
+            if (g == null || g.strokes.isEmpty()) {
+                skipped.append(ch)
+                continue
+            }
+            if (out.size >= limit) {
+                skipped.append(ch)
+                continue
+            }
+            out.add(ch to g)
+        }
+        return Selection(out, skipped.toString())
+    }
+
+    /** 兼容旧调用：按出现顺序去重取前 limit 个。 */
     fun glyphsFor(text: String, limit: Int = 6): List<Pair<Char, Glyph>> {
         val out = ArrayList<Pair<Char, Glyph>>(limit)
         val seen = HashSet<Int>()

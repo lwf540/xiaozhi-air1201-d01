@@ -6,41 +6,54 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
+import com.xiaozhi.ai.audio.AlarmEvents
+import com.xiaozhi.ai.audio.AlarmReceiver
+import com.xiaozhi.ai.audio.AlarmService
 import com.xiaozhi.ai.audio.AudioEvent
 import com.xiaozhi.ai.audio.EnhancedAudioManager
 import com.xiaozhi.ai.audio.VoiceCommandHandler
 import com.xiaozhi.ai.data.ConfigManager
+import com.xiaozhi.ai.data.DisplaySettings
 import com.xiaozhi.ai.data.HanziStrokeRepository
 import com.xiaozhi.ai.data.Message
 import com.xiaozhi.ai.data.MessageRole
 import com.xiaozhi.ai.data.XiaozhiConfig
+import com.xiaozhi.ai.network.McpServer
+import com.xiaozhi.ai.network.OtaService
+import com.xiaozhi.ai.network.SntpClock
+import com.xiaozhi.ai.network.WeatherService
 import com.xiaozhi.ai.network.WebSocketEvent
 import com.xiaozhi.ai.network.WebSocketManager
-import com.xiaozhi.ai.network.OtaService
-import kotlinx.coroutines.flow.*
+import com.xiaozhi.ai.network.WifiProvisioning
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
-/**
- * 对话状态
- */
+/** 对话状态。 */
 enum class ConversationState {
-    IDLE,           // 空闲
-    CONNECTING,     // 连接中
-    LISTENING,      // 聆听中
-    PROCESSING,     // 处理中
-    SPEAKING        // 说话中
+    IDLE, CONNECTING, LISTENING, PROCESSING, SPEAKING
 }
 
 /**
- * 对话ViewModel
+ * 对话 ViewModel：按 ESP32 最后一版的行为统一驱动三栏仪表盘、翻页时钟、笔顺页与闹钟。
+ *
+ * 关键改动（相对上一版）：
+ * - 笔顺改由 MCP 工具 self.hanzi.show(text) 传入目标字，**不再从 TTS 回答文本取前 6 个字**
+ * - 对话保持窗口由 15 秒改为 30 秒，通知横幅额外保持 8 秒，笔顺页存在时禁止翻回时钟
+ * - 点屏 = 通话键（idle/speaking 打断播报开始听、listening 停止听，笔顺页只收起笔顺页）
+ * - 接入天气 / SNTP / WiFi 扫描 / 闹钟 MCP 工具 / 网络对时状态
  */
 class ConversationViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val TAG = "ConversationViewModel"
-        private const val CLOCK_FALLBACK_DELAY_MS = 15_000L
+        private const val CLOCK_HOLD_MS = 30_000L
+        private const val BANNER_HOLD_MS = 8_000L
+        private const val HANZI_ECHO_GUARD_MS = 2_000L
+        private const val CONVERSATION_BUSY_MS = 30_000L
     }
 
     private val gson = Gson()
@@ -48,11 +61,19 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private val audioManager = EnhancedAudioManager(application)
     private val hanziRepo = HanziStrokeRepository(application)
     private val otaService = OtaService()
+    private val configManager = ConfigManager(application)
+    private val displaySettings = DisplaySettings(application)
+    private val alarmService = AlarmService(application)
+    private val weatherService = WeatherService()
+    private val wifiProvisioning = WifiProvisioning(application)
     private val voiceCommandHandler = VoiceCommandHandler(application) { mode ->
         audioManager.setMicMode(mode)
     }
 
-    // 状态管理
+    /** MCP 工具执行器：协议层只管 JSON-RPC，动作全部落在这里。 */
+    private val mcpServer = McpServer { name, args -> executeMcpTool(name, args) }
+
+    // ---- 基础状态 ----
     private val _state = MutableStateFlow(ConversationState.IDLE)
     val state: StateFlow<ConversationState> = _state.asStateFlow()
 
@@ -64,152 +85,154 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
-    
-    // 激活弹窗状态
+
     private val _showActivationDialog = MutableStateFlow(false)
     val showActivationDialog: StateFlow<Boolean> = _showActivationDialog.asStateFlow()
-    
+
     private val _activationCode = MutableStateFlow<String?>(null)
     val activationCode: StateFlow<String?> = _activationCode.asStateFlow()
 
-    // 字幕显示状态
     private val _showSubtitles = MutableStateFlow(false)
     val showSubtitles: StateFlow<Boolean> = _showSubtitles.asStateFlow()
 
-    // 是否显示翻页时钟：对话结束后延迟 15 秒再翻回，避免收音一停就秒跳
+    // ---- 第 7 项：天气 / SNTP / WiFi ----
+    val weather: StateFlow<WeatherService.Info> = weatherService.info
+    val wifiStatus: StateFlow<WifiProvisioning.Status> = wifiProvisioning.status
+    private val _clockSynced = MutableStateFlow(SntpClock.isSynced())
+    val clockSynced: StateFlow<Boolean> = _clockSynced.asStateFlow()
+    private val _isDaytime = MutableStateFlow(displaySettings.isDaytimeNow())
+    val isDaytime: StateFlow<Boolean> = _isDaytime.asStateFlow()
+
+    // ---- 第 4 项：30 秒保持窗口 + 通知横幅 ----
     private val _showClock = MutableStateFlow(true)
     val showClock: StateFlow<Boolean> = _showClock.asStateFlow()
-    private var clockDelayJob: Job? = null
+    private val _bannerText = MutableStateFlow<String?>(null)
+    val bannerText: StateFlow<String?> = _bannerText.asStateFlow()
+    @Volatile private var holdUntilMs = 0L
+    @Volatile private var bannerUntilMs = 0L
+    @Volatile private var lastConversationActivityMs = 0L
 
-    // 汉字笔顺动画：整轮 TTS 播完后按整句汉字网格并行书写，新提问或点屏收起
+    // ---- 第 3 项：MCP 驱动的笔顺页 ----
     private val _hanziGlyphs =
         MutableStateFlow<List<Pair<Char, HanziStrokeRepository.Glyph>>>(emptyList())
     val hanziGlyphs: StateFlow<List<Pair<Char, HanziStrokeRepository.Glyph>>> =
         _hanziGlyphs.asStateFlow()
-    // 一轮 TTS 可能分成多句连续下发，先累积整轮文本，stop 时一次性取字，
-    // 避免每句都覆盖首字、动画反复重启。
-    private val ttsTextBuffer = StringBuilder()
+    private var lastSttText: String? = null
+    private var lastSttAtMs = 0L
 
-    fun dismissHanziAnimation() {
-        _hanziGlyphs.value = emptyList()
-    }
-
-    /** 有对话活动：立即显示对话界面并取消待执行的翻回时钟任务。 */
-    private fun keepConversationUi() {
-        clockDelayJob?.cancel()
-        clockDelayJob = null
-        _showClock.value = false
-    }
-
-    /** 对话结束/断连：延迟 15 秒后再翻回时钟。 */
-    private fun scheduleShowClock() {
-        clockDelayJob?.cancel()
-        clockDelayJob = viewModelScope.launch {
-            delay(CLOCK_FALLBACK_DELAY_MS)
-            _showClock.value = true
-            Log.d(TAG, "对话结束 15 秒后翻回翻页时钟")
-        }
-    }
-
-    // 配置管理
-    private val configManager = ConfigManager(application)
-    private var config = configManager.loadConfig()
-    
-    // 多轮对话支持
+    private var config: XiaozhiConfig = configManager.loadConfig()
     private var isAutoMode = false
-    private var currentUserMessage: String? = null
-
-    // 音频初始化状态
     private var isAudioInitialized = false
 
     init {
-        // 仅启动事件监听
         startEventListening()
+        startDashboardTicker()
+        startAlarmBridge()
+        weatherService.start(viewModelScope)
+        wifiProvisioning.start(viewModelScope)
+        try {
+            alarmService.rescheduleAll()
+        } catch (e: Exception) {
+            Log.w(TAG, "恢复闹钟调度失败", e)
+        }
     }
 
-    /**
-     * 初始化音频服务（在获得权限后调用）
-     */
     @SuppressLint("MissingPermission")
     fun initializeAudio() {
         if (isAudioInitialized) return
-        
-        // 初始化音频管理器
         if (!audioManager.initialize()) {
             _errorMessage.value = "音频系统初始化失败"
         } else {
             isAudioInitialized = true
-            _errorMessage.value = null // 清除可能存在的错误信息
+            _errorMessage.value = null
             Log.d(TAG, "音频系统初始化成功")
         }
     }
-    
-    /**
-     * 启动事件监听
-     */
+
     private fun startEventListening() {
-        // 监听WebSocket事件 - 确保在WebSocket连接之前就开始监听
         viewModelScope.launch {
             Log.d(TAG, "开始监听WebSocket事件")
-            webSocketManager.events.collect { event ->
-                handleWebSocketEvent(event)
-            }
+            webSocketManager.events.collect { event -> handleWebSocketEvent(event) }
         }
-
-        // 监听音频事件
         viewModelScope.launch {
-            audioManager.audioEvents.collect { event ->
-                handleAudioEvent(event)
+            audioManager.audioEvents.collect { event -> handleAudioEvent(event) }
+        }
+    }
+
+    /** 1Hz 仪表 tick：昼夜主题、SNTP 状态、30 秒保持窗口、通知横幅过期、对话忙状态。 */
+    private fun startDashboardTicker() {
+        viewModelScope.launch {
+            while (true) {
+                val now = System.currentTimeMillis()
+                _clockSynced.value = SntpClock.isSynced()
+                _isDaytime.value = displaySettings.isDaytimeNow()
+                if (bannerUntilMs > 0L && now >= bannerUntilMs) {
+                    _bannerText.value = null
+                    bannerUntilMs = 0L
+                }
+                // 对话忙：仅真实播报/思考或最近 30 秒有活动，避免 auto 常驻 LISTENING
+                // 让闹钟每次都被推迟 30 秒。
+                AlarmEvents.conversationBusy =
+                    _state.value == ConversationState.SPEAKING ||
+                        _state.value == ConversationState.PROCESSING ||
+                        now - lastConversationActivityMs < CONVERSATION_BUSY_MS
+
+                val noActivity = now > holdUntilMs
+                val noOverlay = _bannerText.value == null && _hanziGlyphs.value.isEmpty()
+                if (noActivity && noOverlay && !_showClock.value) {
+                    _showClock.value = true
+                    Log.d(TAG, "连续 30 秒无对话活动，翻回翻页时钟")
+                }
+                delay(1000L)
             }
         }
     }
 
-    /**
-     * 执行OTA检查并连接服务器
-     */
+    /** 闹钟到点：横幅提示 8 秒并唤醒对话界面。 */
+    private fun startAlarmBridge() {
+        viewModelScope.launch {
+            AlarmEvents.banner.collect { text ->
+                if (text != null) {
+                    _bannerText.value = text
+                    bannerUntilMs = System.currentTimeMillis() + BANNER_HOLD_MS
+                    // 同时在对话区留一条提示（ESP32 在 chat pane 追加通知）
+                    addMessage(Message(role = MessageRole.SYSTEM, content = text))
+                    keepConversationUi()
+                    Log.d(TAG, "闹钟横幅: $text")
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // OTA / 连接 / 配置（沿用原逻辑）
+    // ------------------------------------------------------------------
+
     private fun performOtaCheck() {
         _state.value = ConversationState.CONNECTING
         viewModelScope.launch {
             try {
-                // 检查OTA URL是否配置
                 if (config.otaUrl.isBlank()) {
-                    Log.w(TAG, "OTA URL未配置，跳过OTA检查直接连接")
                     connectToServer()
                     return@launch
                 }
-                
-                Log.d(TAG, "开始执行OTA检查...")
                 val result = otaService.reportDeviceAndGetOta(
                     clientId = config.uuid,
                     deviceId = config.macAddress,
                     otaUrl = config.otaUrl
                 )
-                
                 result.onSuccess { otaResponse ->
-                    Log.d(TAG, "OTA检查成功")
-                    Log.d(TAG, "服务器时间: ${otaResponse.serverTime.timestamp}")
-                    Log.d(TAG, "固件版本: ${otaResponse.firmware.version}")
-                    Log.d(TAG, "WebSocket URL: ${otaResponse.websocket.url}")
-                    
-                    // 更新WebSocket URL（如果服务器返回了新的URL）
                     updateWebSocketUrl(otaResponse.websocket.url)
-                    
-                    // 处理激活信息（如果是首次激活）
                     otaResponse.activation?.let { activation ->
-                        Log.d(TAG, "设备激活信息: ${activation.message}")
-                        Log.d(TAG, "激活码: ${activation.code}")
-                        // 设备未激活，显示激活弹窗
                         _activationCode.value = activation.code
                         _showActivationDialog.value = true
                         _state.value = ConversationState.IDLE
-                        return@onSuccess // 不连接WebSocket，等待用户确认激活
+                        return@onSuccess
                     }
-                    
-                    // OTA检查完成后连接WebSocket（仅在没有activation时）
                     connectToServer()
-                }.onFailure { exception ->
-                    Log.e(TAG, "OTA检查失败，尝试直接连接", exception)
-                    _errorMessage.value = "OTA检查失败: ${exception.message}"
+                }.onFailure {
+                    Log.e(TAG, "OTA检查失败，尝试直接连接", it)
+                    _errorMessage.value = "OTA检查失败: ${it.message}"
                     connectToServer()
                 }
             } catch (e: Exception) {
@@ -219,57 +242,34 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             }
         }
     }
-    
-    /**
-     * 用户确认激活后连接WebSocket
-     */
+
     fun onActivationConfirmed() {
-        Log.d(TAG, "用户确认激活，开始连接WebSocket")
         _showActivationDialog.value = false
         _activationCode.value = null
         connectToServer()
     }
-    
-    /**
-     * 关闭激活弹窗
-     */
+
     fun dismissActivationDialog() {
         _showActivationDialog.value = false
         _activationCode.value = null
     }
-    
-    /**
-     * 更新WebSocket URL
-     */
+
     private fun updateWebSocketUrl(newUrl: String) {
         if (newUrl.isNotEmpty() && newUrl != config.websocketUrl) {
-            Log.d(TAG, "更新WebSocket URL: $newUrl")
-            // 更新配置中的WebSocket URL
-            val updatedConfig = config.copy(websocketUrl = newUrl)
-            updateConfig(updatedConfig)
+            updateConfig(config.copy(websocketUrl = newUrl))
         }
     }
 
-    /**
-     * 连接到服务器
-     */
     fun connect() {
         performOtaCheck()
     }
 
-    /**
-     * 连接到服务器
-     */
     private fun connectToServer() {
         _state.value = ConversationState.CONNECTING
-        
-        // 如果websocketUrl为空，先请求OTA接口获取websocketUrl
+        keepConversationUi()
         if (config.websocketUrl.isBlank()) {
-            Log.d(TAG, "WebSocket URL为空，先执行OTA检查获取URL")
             performOtaCheckForWebSocketUrl()
         } else {
-            // 直接使用配置的websocketUrl连接
-            Log.d(TAG, "使用配置的WebSocket URL连接: ${config.websocketUrl}")
             webSocketManager.connect(
                 url = config.websocketUrl,
                 deviceId = config.macAddress,
@@ -277,124 +277,81 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             )
         }
     }
-    
-    /**
-     * 专门用于获取WebSocket URL的OTA检查
-     */
+
     private fun performOtaCheckForWebSocketUrl() {
         viewModelScope.launch {
             try {
-                // 检查OTA URL是否配置
                 if (config.otaUrl.isBlank()) {
-                    Log.w(TAG, "OTA URL未配置，无法获取WebSocket URL")
                     _errorMessage.value = "OTA URL未配置，无法连接服务器"
                     _state.value = ConversationState.IDLE
                     return@launch
                 }
-                
-                Log.d(TAG, "执行OTA检查以获取WebSocket URL...")
                 val result = otaService.reportDeviceAndGetOta(
                     clientId = config.uuid,
                     deviceId = config.macAddress,
                     otaUrl = config.otaUrl
                 )
-                
                 result.onSuccess { otaResponse ->
-                    Log.d(TAG, "获取WebSocket URL成功: ${otaResponse.websocket.url}")
-                    
-                    // 更新WebSocket URL
                     updateWebSocketUrl(otaResponse.websocket.url)
-                    
-                    // 处理激活信息（如果是首次激活）
                     otaResponse.activation?.let { activation ->
-                        Log.d(TAG, "设备激活信息: ${activation.message}")
-                        Log.d(TAG, "激活码: ${activation.code}")
-                        // 设备未激活，显示激活弹窗
                         _activationCode.value = activation.code
                         _showActivationDialog.value = true
-                        return@onSuccess // 不连接WebSocket，等待用户确认激活
+                        return@onSuccess
                     }
-                    
-                    // 使用获取到的WebSocket URL连接（仅在没有activation时）
                     webSocketManager.connect(
                         url = otaResponse.websocket.url,
                         deviceId = config.macAddress,
                         token = config.token
                     )
-                }.onFailure { exception ->
-                    Log.e(TAG, "获取WebSocket URL失败", exception)
-                    _errorMessage.value = "获取WebSocket URL失败: ${exception.message}"
+                }.onFailure {
+                    _errorMessage.value = "获取WebSocket URL失败: ${it.message}"
                     _state.value = ConversationState.IDLE
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "获取WebSocket URL异常", e)
                 _errorMessage.value = "获取WebSocket URL异常: ${e.message}"
                 _state.value = ConversationState.IDLE
             }
         }
     }
-    
-    /**
-     * 更新配置
-     */
+
     fun updateConfig(newConfig: XiaozhiConfig) {
         val oldConfig = config
         config = newConfig
         configManager.saveConfig(newConfig)
-        Log.d(TAG, "配置已更新")
-        
-        // 如果WebSocket相关配置发生变化，仅断开当前连接，不自动重连
-        if (oldConfig.websocketUrl != newConfig.websocketUrl || 
+        if (oldConfig.websocketUrl != newConfig.websocketUrl ||
             oldConfig.macAddress != newConfig.macAddress ||
-            oldConfig.token != newConfig.token) {
-            Log.d(TAG, "WebSocket配置发生变化，断开当前连接，等待用户手动点击通话")
+            oldConfig.token != newConfig.token
+        ) {
             disconnect()
         }
     }
 
-    /**
-     * 处理WebSocket事件
-     */
+    // ------------------------------------------------------------------
+    // WebSocket / 协议消息
+    // ------------------------------------------------------------------
+
     private fun handleWebSocketEvent(event: WebSocketEvent) {
-        Log.d(TAG, "收到WebSocket事件: ${event::class.simpleName}")
         when (event) {
-            is WebSocketEvent.HelloReceived -> {
-                Log.d(TAG, "握手完成")
-            }
-            
+            is WebSocketEvent.HelloReceived -> Log.d(TAG, "握手完成")
             is WebSocketEvent.Connected -> {
-                Log.d(TAG, "WebSocket连接成功")
+                Log.d(TAG, "WebSocket连接成功，MCP 能力已在 hello.features 声明")
                 _isConnected.value = true
                 _state.value = ConversationState.IDLE
                 _errorMessage.value = null
                 keepConversationUi()
-
-                // AIR1201-D01 无离线唤醒、且老平板长按手势不可靠，
-                // 连接后直接进入 auto 模式：用户点通话键后直接说话，服务端 VAD 自动断句。
+                // AIR1201-D01 无离线唤醒：连接后直接进 auto，服务端 VAD 断句
                 startAutoConversation()
             }
-
             is WebSocketEvent.Disconnected -> {
-                Log.d(TAG, "WebSocket连接断开")
                 _isConnected.value = false
                 _state.value = ConversationState.IDLE
                 audioManager.stopRecording()
                 audioManager.stopPlaying()
                 scheduleShowClock()
             }
-
-            is WebSocketEvent.TextMessage -> {
-                handleTextMessage(event.message)
-            }
-
-            is WebSocketEvent.BinaryMessage -> {
-                handleBinaryMessage(event.data)
-            }
-            
-            is WebSocketEvent.MCPMessage -> {
-                handleMCPMessage(event.message)
-            }
-
+            is WebSocketEvent.TextMessage -> handleTextMessage(event.message)
+            is WebSocketEvent.BinaryMessage -> handleBinaryMessage(event.data)
+            is WebSocketEvent.MCPMessage -> handleMCPMessage(event.message)
             is WebSocketEvent.Error -> {
                 Log.e(TAG, "WebSocket错误: ${event.error}")
                 _errorMessage.value = event.error
@@ -405,130 +362,91 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    /**
-     * 处理文本消息
-     */
     private fun handleTextMessage(message: String) {
         try {
             val json = gson.fromJson(message, JsonObject::class.java)
             val type = json.get("type")?.asString
-            val sessionId = json.get("session_id")?.asString
-
-            Log.d(TAG, "处理消息类型: $type, session_id: $sessionId")
-
             when (type) {
-                "stt" -> {
-                    // 语音转文本结果
-                    val text = json.get("text")?.asString
-                    if (!text.isNullOrEmpty() && !text.contains("请登录控制面板")) {
-                        currentUserMessage = text
-                        addMessage(Message(
-                            role = MessageRole.USER,
-                            content = text
-                        ))
-                        // 新提问：收起上一轮保留的笔顺动画
-                        dismissHanziAnimation()
-                        // STT结果表示用户说话结束，停止录音
-                        audioManager.stopRecording()
-                        _state.value = ConversationState.PROCESSING
-
-                        // 本地语音指令（关屏/闹钟/停铃），不依赖服务端
-                        try {
-                            voiceCommandHandler.handle(text)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "本地语音指令处理失败", e)
-                        }
-                    }
-                }
-                
+                "stt" -> handleStt(json.get("text")?.asString)
                 "llm" -> {
-                    // 大语言模型结果
-                    val emotion = json.get("emotion")?.asString
                     val text = json.get("text")?.asString
-                    Log.d(TAG, "收到表情: $emotion, 文本: $text")
-                    if (!text.isNullOrEmpty()) {
-                        updateAssistantMessage(text)
-                    }
+                    if (!text.isNullOrEmpty()) updateAssistantMessage(text)
+                    keepConversationUi()
                 }
-                
-                "tts" -> {
-                    val state = json.get("state")?.asString
-                    when (state) {
-                        "sentence_start" -> {
-                            // TTS句子开始，显示要播放的文本
-                            val text = json.get("text")?.asString
-                            if (!text.isNullOrEmpty()) {
-                                updateAssistantMessage(text)
-                                // 累积整轮文本，stop 时一次取全部汉字，避免多句连发时动画反复重启
-                                ttsTextBuffer.append(text)
-                            }
-                        }
-                        "sentence_end" -> {
-                            // TTS句子结束，有时包含完整的句子内容
-                            val text = json.get("text")?.asString
-                            if (!text.isNullOrEmpty()) {
-                                // 检查是否需要更新（如果sentence_start已经包含了这部分内容则跳过，或者直接替换为更完整的text）
-                                // 这里简单处理：如果当前最后一条助手消息内容不包含这段text，则更新/追加
-                                Log.d(TAG, "收到 sentence_end: $text")
-                                // 注意：根据不同服务端的实现，sentence_end 可能包含整句，也可能只是最后一段
-                                // 为了保险，这里我们信任 sentence_end 的完整性，如果它比当前存的长，就用它
-                                syncAssistantMessage(text)
-                            }
-                        }
-                        "start" -> {
-                            // TTS开始播放：开启新一轮文本累积
-                            ttsTextBuffer.clear()
-                            _state.value = ConversationState.SPEAKING
-                            Log.d(TAG, "开始TTS播放")
-                        }
-                        "stop" -> {
-                            // TTS播放结束
-                            audioManager.stopPlaying()
-                            Log.d(TAG, "TTS播放结束")
-
-                            // 整轮播完：把整句汉字排成网格并行书写，写完保留最后一帧
-                            val glyphs = hanziRepo.glyphsFor(ttsTextBuffer.toString())
-                            if (glyphs.isNotEmpty()) {
-                                _hanziGlyphs.value = glyphs
-                                Log.d(TAG, "笔顺动画: ${glyphs.size} 字 (${glyphs.map { it.first }.joinToString("")})")
-                            }
-                            ttsTextBuffer.clear()
-                            
-                            // 根据模式决定下一步
-                            if (isAutoMode) {
-                                // 自动模式：继续下一轮对话，保持对话界面
-                                keepConversationUi()
-                                startNextRound()
-                            } else {
-                                // 手动模式：回到空闲状态，15 秒后翻回时钟
-                                _state.value = ConversationState.IDLE
-                                scheduleShowClock()
-                            }
-                        }
-                    }
-                }
+                "tts" -> handleTts(json)
             }
         } catch (e: Exception) {
             Log.e(TAG, "解析文本消息失败", e)
         }
     }
 
-    /**
-     * 处理二进制消息（音频数据）
-     */
+    private fun handleStt(text: String?) {
+        if (text.isNullOrEmpty() || text.contains("请登录控制面板")) return
+        val now = System.currentTimeMillis()
+        // 2 秒回声保护：同一句话重复到达不算「真实新用户消息」，不收起笔顺页
+        val isEcho = text == lastSttText && now - lastSttAtMs < HANZI_ECHO_GUARD_MS
+        lastSttText = text
+        lastSttAtMs = now
+        addMessage(Message(role = MessageRole.USER, content = text))
+
+        if (!isEcho) {
+            dismissHanziAnimation()
+            // 下一轮真实新对话自动停铃（覆盖「让小智停下来」）
+            if (alarmService.stopRingingOnNewTurn()) {
+                _bannerText.value = null
+                bannerUntilMs = 0L
+            }
+        }
+        audioManager.stopRecording()
+        _state.value = ConversationState.PROCESSING
+        lastConversationActivityMs = now
+        try {
+            voiceCommandHandler.handle(text)
+        } catch (e: Exception) {
+            Log.w(TAG, "本地语音指令处理失败", e)
+        }
+        keepConversationUi()
+    }
+
+    private fun handleTts(json: JsonObject) {
+        when (json.get("state")?.asString) {
+            "sentence_start" -> {
+                val text = json.get("text")?.asString
+                if (!text.isNullOrEmpty()) {
+                    updateAssistantMessage(text)
+                    // 注意：不再把 TTS 文本当作笔顺取字来源
+                }
+            }
+            "sentence_end" -> {
+                val text = json.get("text")?.asString
+                if (!text.isNullOrEmpty()) syncAssistantMessage(text)
+            }
+            "start" -> {
+                _state.value = ConversationState.SPEAKING
+                Log.d(TAG, "开始TTS播放")
+            }
+            "stop" -> {
+                audioManager.stopPlaying()
+                Log.d(TAG, "TTS播放结束（笔顺由 MCP 工具驱动，不从 TTS 文本取字）")
+                if (isAutoMode) {
+                    keepConversationUi()
+                    startNextRound()
+                } else {
+                    _state.value = ConversationState.IDLE
+                }
+            }
+        }
+        lastConversationActivityMs = System.currentTimeMillis()
+        keepConversationUi()
+    }
+
     private fun handleBinaryMessage(data: ByteArray) {
-        
-        Log.d(TAG, "收到二进制消息，长度: ${data.size}")
         audioManager.playAudio(data)
     }
 
-    /**
-     * 处理音频事件
-     */
     private fun handleAudioEvent(event: AudioEvent) {
         when (event) {
             is AudioEvent.AudioData -> {
-                // 只有在聆听状态才发送音频数据
                 if (_state.value == ConversationState.LISTENING) {
                     webSocketManager.sendBinaryMessage(event.data)
                 }
@@ -541,158 +459,207 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
+    // ------------------------------------------------------------------
+    // 第 4 项：点屏 / 保持窗口 / 横幅
+    // ------------------------------------------------------------------
+
+    /** 有对话活动：显示对话界面并把 30 秒保持窗口顺延。 */
+    private fun keepConversationUi() {
+        holdUntilMs = System.currentTimeMillis() + CLOCK_HOLD_MS
+        _showClock.value = false
+    }
+
+    /** 兼容性保留：保持窗口由 1Hz ticker 统一判定，不再起独立延迟任务。 */
+    private fun scheduleShowClock() {
+        // no-op：断连后仍按最后一次活动算 30 秒
+    }
+
     /**
-     * 开始聆听（手动模式）
+     * 点屏 = 通话键（ESP32 ScreenPower / tri_pane 的点击策略）。
+     * 笔顺页开着时只收起笔顺页；响铃时先停铃；
+     * idle/speaking 打断播报开始听，listening 停止听。
      */
-    fun startListening() {
-        if (_state.value != ConversationState.IDLE || !_isConnected.value) {
+    fun onScreenTap() {
+        displaySettings.markInteraction()
+        if (_hanziGlyphs.value.isNotEmpty()) {
+            dismissHanziAnimation()
+            keepConversationUi()
             return
         }
+        if (AlarmReceiver.isRinging()) {
+            alarmService.stopRingingOnNewTurn()
+            _bannerText.value = null
+            bannerUntilMs = 0L
+            keepConversationUi()
+            return
+        }
+        when (_state.value) {
+            ConversationState.LISTENING -> stopListening()
+            ConversationState.SPEAKING, ConversationState.PROCESSING -> interrupt()
+            ConversationState.IDLE -> {
+                if (!_isConnected.value) connect() else startAutoConversation()
+            }
+            ConversationState.CONNECTING -> Unit
+        }
+        keepConversationUi()
+    }
 
+    fun onBannerTapped() {
+        alarmService.stopRingingOnNewTurn()
+        _bannerText.value = null
+        bannerUntilMs = 0L
+        keepConversationUi()
+    }
+
+    fun dismissHanziAnimation() {
+        _hanziGlyphs.value = emptyList()
+    }
+
+    // ------------------------------------------------------------------
+    // 第 3/6 项：MCP 工具执行
+    // ------------------------------------------------------------------
+
+    private fun handleMCPMessage(payload: String) {
+        Log.d(TAG, "收到MCP消息: $payload")
+        val reply = mcpServer.handle(payload)
+        if (reply != null) {
+            webSocketManager.sendMcpMessage(reply)
+            Log.d(TAG, "MCP回复: $reply")
+        }
+    }
+
+    private fun executeMcpTool(name: String, args: JsonObject): String {
+        Log.d(TAG, "执行MCP工具: $name args=$args")
+        keepConversationUi()
+        return when (name) {
+            "self.hanzi.show" -> showHanzi(argString(args, "text"))
+            "self.alarm.set" -> alarmService.add(
+                timeText = argString(args, "time"),
+                label = argString(args, "label"),
+                repeatText = argString(args, "repeat").ifBlank { "once" },
+                minutes = argInt(args, "minutes")
+            )
+            "self.alarm.list" -> alarmService.list()
+            "self.alarm.cancel" -> alarmService.cancel(argInt(args, "id"))
+            "self.alarm.stop" -> alarmService.stop()
+            "self.alarm.now" -> alarmService.now()
+            else -> "未知工具：$name"
+        }
+    }
+
+    /** MCP self.hanzi.show：由模型显式传入「用户问的那个字」。 */
+    private fun showHanzi(text: String): String {
+        if (text.isBlank()) return "请告诉我具体要演示哪个字。"
+        val selection = hanziRepo.select(text, 9)
+        if (selection.glyphs.isEmpty()) {
+            return "字库里没有找到要演示的字${if (selection.skipped.isNotEmpty()) "：${selection.skipped}" else ""}"
+        }
+        _hanziGlyphs.value = selection.glyphs
+        keepConversationUi()
+        val chars = selection.glyphs.joinToString("") { it.first.toString() }
+        Log.d(TAG, "笔顺动画(MCP): ${selection.glyphs.size} 字 ($chars) skipped=${selection.skipped}")
+
+        val first = selection.glyphs.first()
+        var message = "已在屏幕中间演示「${first.first}」，共 ${first.second.strokes.size} 笔，" +
+            "写完后会一直留在屏幕上，点一下屏幕即可收起"
+        if (selection.glyphs.size > 1) {
+            message += "，另外 ${selection.glyphs.size - 1} 个字一起显示在同一页"
+        }
+        if (selection.skipped.isNotEmpty()) {
+            message += "。字库里暂时没有：${selection.skipped}"
+        }
+        return message
+    }
+
+    private fun argString(args: JsonObject, key: String): String {
+        val e: JsonElement = args.get(key) ?: return ""
+        return if (e.isJsonPrimitive) e.asString else ""
+    }
+
+    private fun argInt(args: JsonObject, key: String): Int {
+        val e: JsonElement = args.get(key) ?: return 0
+        return if (e.isJsonPrimitive) {
+            try { e.asInt } catch (_: Exception) { 0 }
+        } else 0
+    }
+
+    // ------------------------------------------------------------------
+    // 对话控制（沿用原逻辑）
+    // ------------------------------------------------------------------
+
+    fun startListening() {
+        if (_state.value != ConversationState.IDLE || !_isConnected.value) return
         isAutoMode = false
         keepConversationUi()
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
-        
-        // 发送开始聆听消息
         webSocketManager.sendStartListening("manual")
         Log.d(TAG, "开始手动聆听")
     }
 
-    /**
-     * 点击/长按头像：仅作为打断按钮使用。
-     * 正常说话由 auto 模式的服务端 VAD 自动断句，无需按住。
-     */
     fun onHoldToTalkPressed() {
-        // 正在回答/思考时点击头像可打断；其余状态不干预 auto 拾音
         if (_state.value == ConversationState.SPEAKING || _state.value == ConversationState.PROCESSING) {
             interrupt()
         }
     }
 
-    /**
-     * 保留方法以兼容界面调用；auto 模式下松手不做任何事。
-     */
-    fun onHoldToTalkReleased() {
-        // no-op
-    }
+    fun onHoldToTalkReleased() { /* no-op：auto 模式由服务端 VAD 断句 */ }
 
-    /**
-     * 开始自动对话模式
-     */
     fun startAutoConversation() {
-        if (_state.value != ConversationState.IDLE || !_isConnected.value) {
-            return
-        }
-
+        if (_state.value != ConversationState.IDLE || !_isConnected.value) return
         isAutoMode = true
         keepConversationUi()
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
-        
-        // 发送开始聆听消息
         webSocketManager.sendStartListening("auto")
         Log.d(TAG, "开始自动对话模式")
     }
 
-    /**
-     * 停止聆听
-     */
     fun stopListening() {
-        if (_state.value != ConversationState.LISTENING) {
-            return
-        }
-
+        if (_state.value != ConversationState.LISTENING) return
         audioManager.stopRecording()
         _state.value = ConversationState.PROCESSING
-        
-        // 发送停止聆听消息
         webSocketManager.sendStopListening()
+        keepConversationUi()
         Log.d(TAG, "停止聆听")
     }
 
-    /**
-     * 取消当前录音并发送中止信号（可选原因）
-     * 用于上滑取消等场景：立即停止录音、停止Opus数据传输，并发送 type=abort 给服务器。
-     */
     fun cancelListeningWithAbort(reason: String = "user_interrupt") {
-        // 将状态置为IDLE，确保 handleAudioEvent 不再发送后续音频帧
-        if (_state.value == ConversationState.LISTENING) {
-            _state.value = ConversationState.IDLE
-        }
-        // 停止录音，确保底层不再采集与编码音频
+        if (_state.value == ConversationState.LISTENING) _state.value = ConversationState.IDLE
         audioManager.stopRecording()
-
-        // 发送中止信号到服务器，包含 session_id 与原因
         webSocketManager.sendAbort(reason)
-
-        Log.d(TAG, "取消录音并发送中止: $reason")
+        keepConversationUi()
     }
 
-    /**
-     * 开始下一轮对话（自动模式）
-     */
     private fun startNextRound() {
         if (!isAutoMode || !_isConnected.value) {
             _state.value = ConversationState.IDLE
-            scheduleShowClock()
             return
         }
-
         keepConversationUi()
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
-        
-        // 发送开始聆听消息
         webSocketManager.sendStartListening("auto")
-        Log.d(TAG, "开始下一轮自动对话")
     }
 
-    /**
-     * 发送文本消息
-     */
     fun sendTextMessage(text: String) {
-        if (!_isConnected.value || text.isBlank()) {
-            return
-        }
-        // 发送唤醒词检测消息
+        if (!_isConnected.value || text.isBlank()) return
         webSocketManager.sendTextRequest(text)
         _state.value = ConversationState.PROCESSING
-        Log.d(TAG, "发送文本消息: $text")
+        keepConversationUi()
     }
 
-    /**
-     * 发送初始化消息（设备激活时使用，不添加到对话列表）
-     */
-    private fun sendInitializationMessage() {
-        // 发送"初始化"文本消息，但不添加到对话列表
-        webSocketManager.sendTextRequest("初始化")
-        Log.d(TAG, "发送设备初始化消息")
-    }
-
-    /**
-     * 打断当前对话
-     */
     fun interrupt() {
         audioManager.stopPlaying()
         audioManager.stopRecording()
-        
-        // 发送中断消息
         webSocketManager.sendAbort("user_interrupt")
-        
-        // 打断后恢复 auto 监听，用户无需重新点通话键即可继续说话
         _state.value = ConversationState.IDLE
-        if (_isConnected.value) {
-            startAutoConversation()
-        }
+        if (_isConnected.value) startAutoConversation()
+        keepConversationUi()
         Log.d(TAG, "用户打断对话，已恢复自动监听")
     }
 
-    /**
-     * 断开连接并停止所有操作
-     */
     fun disconnect() {
-        Log.d(TAG, "正在断开连接...")
         audioManager.stopRecording()
         audioManager.stopPlaying()
         webSocketManager.disconnect()
@@ -701,118 +668,72 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         isAutoMode = false
     }
 
-    /**
-     * 更新助手消息（用于流式输出）
-     */
+    fun reconnect() {
+        webSocketManager.disconnect()
+        connectToServer()
+    }
+
+    // ------------------------------------------------------------------
+    // 消息辅助
+    // ------------------------------------------------------------------
+
     private fun updateAssistantMessage(text: String) {
-        val currentMessages = _messages.value.toMutableList()
-        if (currentMessages.isNotEmpty() && currentMessages.last().role == MessageRole.ASSISTANT) {
-            val lastMessage = currentMessages.last()
-            // 如果最后一条消息是助手发的，则追加内容
-            currentMessages[currentMessages.size - 1] = lastMessage.copy(
-                content = lastMessage.content + text
-            )
-            _messages.value = currentMessages
+        val current = _messages.value.toMutableList()
+        if (current.isNotEmpty() && current.last().role == MessageRole.ASSISTANT) {
+            val last = current.last()
+            current[current.size - 1] = last.copy(content = last.content + text)
+            _messages.value = current
         } else {
-            // 否则新增一条助手消息
-            addMessage(Message(
-                role = MessageRole.ASSISTANT,
-                content = text
-            ))
+            addMessage(Message(role = MessageRole.ASSISTANT, content = text))
         }
     }
 
-    /**
-     * 同步助手消息（用于确保 sentence_end 的完整性）
-     */
     private fun syncAssistantMessage(text: String) {
-        val currentMessages = _messages.value.toMutableList()
-        if (currentMessages.isNotEmpty() && currentMessages.last().role == MessageRole.ASSISTANT) {
-            val lastMessage = currentMessages.last()
-            // 如果最后一条消息长度小于新收到的完整文本，则更新它
-            if (lastMessage.content.length < text.length) {
-                currentMessages[currentMessages.size - 1] = lastMessage.copy(content = text)
-                _messages.value = currentMessages
+        val current = _messages.value.toMutableList()
+        if (current.isNotEmpty() && current.last().role == MessageRole.ASSISTANT) {
+            val last = current.last()
+            if (last.content.length < text.length) {
+                current[current.size - 1] = last.copy(content = text)
+                _messages.value = current
             }
         } else {
             addMessage(Message(role = MessageRole.ASSISTANT, content = text))
         }
     }
 
-    /**
-     * 停止自动对话模式
-     */
     fun stopAutoConversation() {
         isAutoMode = false
         audioManager.stopRecording()
         audioManager.stopPlaying()
-        
-        // 发送中断消息
         webSocketManager.sendAbort("stop_auto_mode")
-        
         _state.value = ConversationState.IDLE
-        Log.d(TAG, "停止自动对话模式")
+        keepConversationUi()
     }
 
-    /**
-     * 添加消息到列表
-     */
     private fun addMessage(message: Message) {
+        // 三栏右栏历史永不清除（不在这里做容量裁剪）
         _messages.value = _messages.value + message
     }
 
-    /**
-     * 清除错误消息
-     */
     fun clearError() {
         _errorMessage.value = null
     }
 
-    /**
-     * 清除对话历史
-     */
     fun clearMessages() {
         _messages.value = emptyList()
     }
 
-    /**
-     * 重新连接
-     */
-    fun reconnect() {
-        webSocketManager.disconnect()
-        connectToServer()
-    }
-
-    /**
-     * 测试音频播放
-     */
     fun testAudioPlayback() {
         audioManager.testAudioPlayback()
     }
 
-    /**
-     * 切换字幕显示状态
-     */
     fun toggleSubtitles() {
         _showSubtitles.value = !_showSubtitles.value
-        Log.d(TAG, "字幕显示状态切换为: ${_showSubtitles.value}")
-    }
-
-    /**
-     * 处理MCP消息
-     */
-    private fun handleMCPMessage(message: String) {
-        Log.d(TAG, "收到MCP消息: $message")
-        
-        // 添加MCP消息到对话列表（可选）
-        addMessage(Message(
-            role = MessageRole.SYSTEM,
-            content = "MCP: $message"
-        ))
     }
 
     override fun onCleared() {
         super.onCleared()
+        wifiProvisioning.stop()
         audioManager.cleanup()
         webSocketManager.cleanup()
     }
