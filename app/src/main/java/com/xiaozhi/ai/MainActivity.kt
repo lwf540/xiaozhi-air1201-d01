@@ -92,13 +92,36 @@ class MainActivity : ComponentActivity() {
                 ) {
                     val conversationViewModel: ConversationViewModel = viewModel()
 
-                    // 10 分钟无对话自动息屏：定时检查，仅覆盖黑色遮罩（真息屏需系统休眠，
-                    // 这里用全黑遮罩 + 亮度降到最低实现等效效果，点击任意处立即恢复）。
+                    // 翻页时钟页面（含从设置页返回后翻回时钟）保持常亮：
+                    // 既不进入待机息屏遮罩，也不让系统自动休眠。
+                    // 离开时钟页面后恢复原来的 10 分钟无对话息屏策略。
+                    val showClock by conversationViewModel.showClock.collectAsState()
+                    val hanziGlyphs by conversationViewModel.hanziGlyphs.collectAsState()
+                    val clockOnScreen = showClock && hanziGlyphs.isEmpty()
+
                     var screenAsleep by remember { mutableStateOf(false) }
-                    LaunchedEffect(Unit) {
-                        while (true) {
-                            kotlinx.coroutines.delay(30_000L)
-                            if (displaySettings.shouldSleep()) screenAsleep = true
+                    LaunchedEffect(clockOnScreen) {
+                        if (clockOnScreen) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            displaySettings.wakeUp()
+                            screenAsleep = false
+                            val lp = window.attributes
+                            lp.screenBrightness =
+                                (displaySettings.brightness / 100f).coerceIn(0.01f, 1f)
+                            window.attributes = lp
+                            // 常亮期间持续视为活跃：离开时钟后重新计时，不会立刻黑屏；
+                            // 同时清掉可能残留的语音关屏标记
+                            while (true) {
+                                kotlinx.coroutines.delay(30_000L)
+                                displaySettings.wakeUp()
+                                screenAsleep = false
+                            }
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            while (true) {
+                                kotlinx.coroutines.delay(30_000L)
+                                if (displaySettings.shouldSleep()) screenAsleep = true
+                            }
                         }
                     }
 
