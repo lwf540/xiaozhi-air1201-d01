@@ -19,7 +19,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,7 +29,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
@@ -37,6 +38,9 @@ import java.util.Locale
 /**
  * 待机翻页时钟：全屏 HH:MM:SS 折叠翻页动画 + 底部日期/星期/温度/生肖。
  * 横屏 1024x600 下自适应缩放。
+ *
+ * 注意：时间必须由 Compose State 驱动。此前版本把时间放在普通 Kotlin 类的普通 var 里，
+ * LaunchedEffect 里 tick() 改了值却不会触发重组，界面永远停在构造时的 00:00:00。
  */
 @Composable
 fun FlipClock(
@@ -45,13 +49,34 @@ fun FlipClock(
     temperature: String = "",
     isDaytime: Boolean = true
 ) {
-    val timeState = remember { TimeState() }
+    var now by remember { mutableStateOf(Calendar.getInstance()) }
 
     LaunchedEffect(Unit) {
         while (true) {
-            timeState.tick()
-            kotlinx.coroutines.delay(1000)
+            now = Calendar.getInstance()
+            // 对齐到整秒边界，避免翻页动画因 delay 抖动出现跳秒/重复秒
+            kotlinx.coroutines.delay(1000L - System.currentTimeMillis() % 1000L)
         }
+    }
+
+    val time = "%02d:%02d:%02d".format(
+        now.get(Calendar.HOUR_OF_DAY),
+        now.get(Calendar.MINUTE),
+        now.get(Calendar.SECOND)
+    )
+    val weekday = when (now.get(Calendar.DAY_OF_WEEK)) {
+        Calendar.MONDAY -> "星期一"
+        Calendar.TUESDAY -> "星期二"
+        Calendar.WEDNESDAY -> "星期三"
+        Calendar.THURSDAY -> "星期四"
+        Calendar.FRIDAY -> "星期五"
+        Calendar.SATURDAY -> "星期六"
+        else -> "星期日"
+    }
+    val dateLine = SimpleDateFormat("yyyy年M月d日", Locale.CHINA).format(now.time) + "  " + weekday
+    val subLine = buildString {
+        if (temperature.isNotBlank()) append(temperature).append("  ")
+        append("生肖").append(chineseZodiac(now.get(Calendar.YEAR)))
     }
 
     val bg = if (isDaytime) Color(0xFFF8F9FF) else Color(0xFF121826)
@@ -71,24 +96,24 @@ fun FlipClock(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                FlipDigit(timeState.hh1, card, mainText, compact)
-                FlipDigit(timeState.hh2, card, mainText, compact)
+                FlipDigit(time[0], card, mainText, compact)
+                FlipDigit(time[1], card, mainText, compact)
                 Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
                 FlipSeparator(":", mainText, compact)
                 Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
-                FlipDigit(timeState.mm1, card, mainText, compact)
-                FlipDigit(timeState.mm2, card, mainText, compact)
+                FlipDigit(time[3], card, mainText, compact)
+                FlipDigit(time[4], card, mainText, compact)
                 Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
                 FlipSeparator(":", mainText, compact)
                 Spacer(Modifier.width(if (compact) 4.dp else 8.dp))
-                FlipDigit(timeState.ss1, card, accent, compact)
-                FlipDigit(timeState.ss2, card, accent, compact)
+                FlipDigit(time[6], card, accent, compact)
+                FlipDigit(time[7], card, accent, compact)
             }
 
             Spacer(Modifier.height(if (compact) 8.dp else 20.dp))
 
             Text(
-                text = timeState.dateLine,
+                text = dateLine,
                 color = mainText,
                 fontSize = if (compact) 14.sp else 20.sp,
                 fontWeight = FontWeight.Medium,
@@ -96,7 +121,7 @@ fun FlipClock(
             )
             Spacer(Modifier.height(if (compact) 2.dp else 6.dp))
             Text(
-                text = timeState.subLine(temperature),
+                text = subLine,
                 color = subText,
                 fontSize = if (compact) 12.sp else 16.sp,
                 textAlign = TextAlign.Center
@@ -142,49 +167,7 @@ private fun FlipSeparator(text: String, color: Color, compact: Boolean) {
     )
 }
 
-/** 依据 Android 系统时间刷新，不依赖网络。 */
-private class TimeState {
-    var hh1 = '0'; private set
-    var hh2 = '0'; private set
-    var mm1 = '0'; private set
-    var mm2 = '0'; private set
-    var ss1 = '0'; private set
-    var ss2 = '0'; private set
-    var dateLine = ""; private set
-    private var weekday = ""
-    private var zodiac = ""
-
-    fun tick() {
-        val now = Calendar.getInstance()
-        val hh = now.get(Calendar.HOUR_OF_DAY)
-        val mm = now.get(Calendar.MINUTE)
-        val ss = now.get(Calendar.SECOND)
-        val t = "%02d:%02d:%02d".format(hh, mm, ss)
-        hh1 = t[0]; hh2 = t[1]
-        mm1 = t[3]; mm2 = t[4]
-        ss1 = t[6]; ss2 = t[7]
-
-        val dateFmt = SimpleDateFormat("yyyy年M月d日", Locale.CHINA)
-        weekday = when (now.get(Calendar.DAY_OF_WEEK)) {
-            Calendar.MONDAY -> "星期一"
-            Calendar.TUESDAY -> "星期二"
-            Calendar.WEDNESDAY -> "星期三"
-            Calendar.THURSDAY -> "星期四"
-            Calendar.FRIDAY -> "星期五"
-            Calendar.SATURDAY -> "星期六"
-            else -> "星期日"
-        }
-        dateLine = dateFmt.format(now.time) + "  " + weekday
-        zodiac = chineseZodiac(now.get(Calendar.YEAR))
-    }
-
-    fun subLine(temperature: String): String = buildString {
-        if (temperature.isNotBlank()) append(temperature).append("  ")
-        append(zodiac)
-    }
-
-    private fun chineseZodiac(year: Int): String {
-        val names = arrayOf("鼠", "牛", "虎", "兔", "龙", "蛇", "马", "羊", "猴", "鸡", "狗", "猪")
-        return "生肖" + names[((year - 4) % 12 + 12) % 12]
-    }
+private fun chineseZodiac(year: Int): String {
+    val names = arrayOf("鼠", "牛", "虎", "兔", "龙", "蛇", "马", "羊", "猴", "鸡", "狗", "猪")
+    return names[((year - 4) % 12 + 12) % 12]
 }
