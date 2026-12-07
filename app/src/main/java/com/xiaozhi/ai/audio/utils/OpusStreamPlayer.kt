@@ -39,11 +39,16 @@ class OpusStreamPlayer(
 
     init {
         val channelConfig = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
-        val bufferSize = AudioTrack.getMinBufferSize(
+        val minBuffer = AudioTrack.getMinBufferSize(
             sampleRate,
             channelConfig,
             AudioFormat.ENCODING_PCM_16BIT
-        ) * 2 // Increase buffer size
+        )
+        // 设备负载高（load 6~7）时小缓冲极易 underrun 造成卡顿。
+        // 取 min*8 且至少 500ms 数据量（16bit PCM: sampleRate*channels*2*0.5）。
+        val halfSecondBytes = (sampleRate * (if (channels == 1) 1 else 2) * 2 * 0.5).toInt()
+        val bufferSize = maxOf(minBuffer * 8, halfSecondBytes)
+        Log.d(TAG, "AudioTrack缓冲: min=$minBuffer 实际=$bufferSize")
 
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -167,6 +172,8 @@ class OpusStreamPlayer(
         }
 
         playbackJob = playerScope.launch {
+            var writeCount = 0
+            var totalBytes = 0L
             try {
                 Log.d(TAG, "开始收集PCM数据流")
                 pcmFlow.collect { pcmData ->
@@ -175,7 +182,14 @@ class OpusStreamPlayer(
                         if (bytesWritten < 0) {
                             Log.e(TAG, "AudioTrack写入失败: $bytesWritten")
                         } else {
-                            Log.d(TAG, "AudioTrack写入成功: $bytesWritten bytes")
+                            writeCount++
+                            totalBytes += bytesWritten
+                            // 每 50 帧(约3s)统计一次，避免每帧 Log.d 阻塞播放线程造成卡顿
+                            if (writeCount >= 50) {
+                                Log.d(TAG, "AudioTrack写入 $writeCount 帧 共 $totalBytes bytes")
+                                writeCount = 0
+                                totalBytes = 0
+                            }
                         }
                     }
                 }

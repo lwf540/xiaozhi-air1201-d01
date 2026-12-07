@@ -51,13 +51,20 @@ class EnhancedAudioManager(private val context: Context) {
         private val PREFERRED_SOURCE = MediaRecorder.AudioSource.VOICE_COMMUNICATION
         private const val MIN_VALID_PEAK = 60      // 音源探测有效信号门限
         private const val MIN_STEREO_PEAK = 120    // 立体声探测有效信号门限
-        private const val MAX_SILENT_FRAMES = 120  // 连续静音帧阈值(约 7.2s)触发自愈
+        // 录音自愈策略（保守）：安静环境 PCM 全零是正常现象，绝不触发重建。
+        // 只有连续多帧 read()<0（明确的设备错误）才允许重建，且有次数/冷却限制。
+        private const val MAX_READ_ERRORS = 15        // 连续 15 帧 read 错误才认定设备异常
+        private const val MAX_REBUILDS_PER_SESSION = 2 // 每次录音最多重建 2 次，杜绝死循环
+        private const val REBUILD_COOLDOWN_MS = 3000L   // 两次重建最小间隔
     }
 
     @Volatile
     private var audioRecord: AudioRecord? = null
     @Volatile
     private var isRecording = false
+    // 重建节流：防止正常静音/瞬时错误导致反复重建 AudioRecord 耗尽 native 句柄
+    private var rebuildCountThisSession = 0
+    private var lastRebuildAtMs = 0L
     private var isPlayingState = false
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     
@@ -442,6 +449,10 @@ class EnhancedAudioManager(private val context: Context) {
     fun startRecording() {
         if (isRecording) return
 
+        // 每次新的录音会话重置重建预算
+        rebuildCountThisSession = 0
+        lastRebuildAtMs = 0L
+
         if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
             try {
                 setupAudioRecord()
@@ -467,27 +478,30 @@ class EnhancedAudioManager(private val context: Context) {
                 var frameCount = 0
                 var windowPeak = 0
                 var windowNonZero = 0
-                var silentFrames = 0
+                var readErrors = 0
                 while (isRecording) {
                     val record = audioRecord
                     if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
-                        rebuildSafely()
-                        silentFrames = 0
+                        // 设备未就绪不在此疯狂重建，交给节流函数按冷却处理
+                        rebuildSafely("录音器未初始化")
+                        kotlinx.coroutines.delay(200)
                         continue
                     }
                     if (buffer.size != activeFrameSize) buffer = ByteArray(activeFrameSize)
                     micMode = audioSettings.micMode
                     val bytesRead = record.read(buffer, 0, buffer.size)
-                    if (bytesRead <= 0) {
-                        if (bytesRead < 0) Log.w(TAG, "AudioRecord.read 错误=$bytesRead")
-                        silentFrames++
-                        if (silentFrames >= MAX_SILENT_FRAMES) {
-                            Log.w(TAG, "连续 $silentFrames 帧无有效数据，自动重建录音器")
-                            rebuildSafely()
-                            silentFrames = 0
+                    if (bytesRead < 0) {
+                        // 只有明确的 read() 错误才计数；bytesRead==0 或全零 PCM 都是正常的安静状态
+                        readErrors++
+                        if (readErrors >= MAX_READ_ERRORS) {
+                            Log.w(TAG, "连续 $readErrors 帧 read 错误，尝试重建录音器")
+                            rebuildSafely("read 连续错误")
+                            readErrors = 0
                         }
                         continue
                     }
+                    readErrors = 0
+                    if (bytesRead == 0) continue   // 本帧无数据：正常，绝不重建
                     val pcm = if (stereoAvailable && bytesRead >= FRAME_SIZE * 2) {
                         val stereo = buffer.copyOf(bytesRead)
                         val processor = stereoArrayProcessor
@@ -514,12 +528,8 @@ class EnhancedAudioManager(private val context: Context) {
                         if (amplitude > windowPeak) windowPeak = amplitude
                         i += 2
                     }
-                    if (frameNonZero == 0 || framePeak == 0) silentFrames++ else silentFrames = 0
-                    if (silentFrames >= MAX_SILENT_FRAMES) {
-                        Log.w(TAG, "连续 $silentFrames 帧全零 PCM，自动重建录音器（降级单声道）")
-                        rebuildSafely()
-                        silentFrames = 0
-                    }
+                    // 注意：全零 PCM = 环境安静，是正常状态，绝不能触发重建。
+                    // （旧版在这里每 7.2s 重建一次，导致 native 句柄耗尽、待机后无法收音）
                     frameCount++
                     if (frameCount >= 50) {
                         Log.d(TAG, "PCM幅度统计(50帧): nonZero=$windowNonZero peak=$windowPeak dualMic=$useStereoArray")
@@ -540,9 +550,23 @@ class EnhancedAudioManager(private val context: Context) {
         }
     }
 
-    /** 运行时自愈：强制用单声道 + VOICE_COMMUNICATION 重建录音器并立刻开录。 */
-    private fun rebuildSafely() {
+    /**
+     * 运行时自愈：强制用单声道 + VOICE_COMMUNICATION 重建录音器并立刻开录。
+     * 严格节流：每次录音会话最多重建 MAX_REBUILDS_PER_SESSION 次，且两次间隔至少
+     * REBUILD_COOLDOWN_MS。到达上限后不再重建，避免疯狂创建/释放 AudioRecord
+     * 耗尽 native 句柄（曾导致 pthread_create OOM 与待机后彻底无法收音）。
+     */
+    private fun rebuildSafely(reason: String) {
         if (!isRecording) return
+        val now = System.currentTimeMillis()
+        if (rebuildCountThisSession >= MAX_REBUILDS_PER_SESSION) {
+            Log.e(TAG, "重建次数已达上限($MAX_REBUILDS_PER_SESSION)，停止重建: $reason")
+            return
+        }
+        if (now - lastRebuildAtMs < REBUILD_COOLDOWN_MS) return
+        rebuildCountThisSession++
+        lastRebuildAtMs = now
+        Log.w(TAG, "重建录音器($reason) 第 $rebuildCountThisSession 次")
         try {
             setupAudioRecord(forceSafe = true)
             val rec = audioRecord
@@ -554,7 +578,7 @@ class EnhancedAudioManager(private val context: Context) {
                 switchVotes = 0
                 Log.d(TAG, "录音器已重建: 单声道 + VOICE_COMMUNICATION")
             } else {
-                Log.e(TAG, "录音器重建失败，等待下一轮重试")
+                Log.e(TAG, "录音器重建失败，本会话不再重试")
             }
         } catch (e: Exception) {
             Log.e(TAG, "录音器重建异常", e)
