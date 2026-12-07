@@ -54,6 +54,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         private const val BANNER_HOLD_MS = 8_000L
         private const val HANZI_ECHO_GUARD_MS = 2_000L
         private const val CONVERSATION_BUSY_MS = 30_000L
+        // TTS stop 后重启监听的短延时：等播放队列排空、服务端会话状态稳定
+        private const val TTS_RESUME_DELAY_MS = 250L
+        // 看门狗：SPEAKING 超过该时长没有任何音频/文本活动，强制恢复监听
+        private const val SPEAK_WATCHDOG_MS = 20_000L
     }
 
     private val gson = Gson()
@@ -123,6 +127,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private var config: XiaozhiConfig = configManager.loadConfig()
     private var isAutoMode = false
     private var isAudioInitialized = false
+    // 防止 tts/stop 与看门狗同时触发时重复执行 abort + 重启监听
+    @Volatile private var resumeInFlight = false
 
     init {
         startEventListening()
@@ -176,6 +182,15 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                     _state.value == ConversationState.SPEAKING ||
                         _state.value == ConversationState.PROCESSING ||
                         now - lastConversationActivityMs < CONVERSATION_BUSY_MS
+
+                // 看门狗兜底：服务端 tts/stop 丢失或延迟时，SPEAKING 会永久卡住，
+                // 表现为「每一轮都要手动点屏才能继续说话」。超过阈值无活动则强制恢复监听。
+                if (_state.value == ConversationState.SPEAKING &&
+                    now - lastConversationActivityMs >= SPEAK_WATCHDOG_MS
+                ) {
+                    Log.w(TAG, "TTS 看门狗：SPEAKING 超过 ${SPEAK_WATCHDOG_MS}ms 无活动，强制恢复连续监听")
+                    resumeAutoListeningAfterTts("watchdog")
+                }
 
                 val noActivity = now > holdUntilMs
                 val noOverlay = _bannerText.value == null && _hanziGlyphs.value.isEmpty()
@@ -430,7 +445,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
                 Log.d(TAG, "TTS播放结束（笔顺由 MCP 工具驱动，不从 TTS 文本取字）")
                 if (isAutoMode) {
                     keepConversationUi()
-                    startNextRound()
+                    // 关键修复：复用「手动点屏能成功」的恢复路径——先 abort 清理
+                    // 服务端上一轮的 speaking 会话，再重新 listen/start + 开录。
+                    // 直接调 startNextRound() 只发 listen/start，服务端可能仍停留在
+                    // 上一轮状态而忽略，导致每轮都要手动触发。
+                    resumeAutoListeningAfterTts("tts_stop")
                 } else {
                     _state.value = ConversationState.IDLE
                 }
@@ -441,6 +460,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     private fun handleBinaryMessage(data: ByteArray) {
+        // 播报期间持续有下行音频帧：刷新活动时间，避免长回答触发 SPEAKING 看门狗
+        lastConversationActivityMs = System.currentTimeMillis()
         audioManager.playAudio(data)
     }
 
@@ -640,6 +661,55 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         _state.value = ConversationState.LISTENING
         audioManager.startRecording()
         webSocketManager.sendStartListening("auto")
+    }
+
+    /**
+     * TTS 播完后恢复下一轮连续监听（自动模式核心）。
+     *
+     * 与旧的 startNextRound() 区别：先发 abort 让服务端清掉上一轮的 speaking /
+     * 会话状态，再重新 listen/start + 开录。这正是「手动点屏能继续对话」所走的路径，
+     * 因此自动恢复必须和它一致，否则服务端会忽略裸 listen/start。
+     *
+     * @param reason 触发来源：tts_stop（正常）/ watchdog（stop 丢失兜底）
+     */
+    private fun resumeAutoListeningAfterTts(reason: String) {
+        if (!isAutoMode || !_isConnected.value) {
+            _state.value = ConversationState.IDLE
+            return
+        }
+        if (resumeInFlight) {
+            Log.d(TAG, "恢复监听已在进行中，跳过重复触发: $reason")
+            return
+        }
+        resumeInFlight = true
+        keepConversationUi()
+        viewModelScope.launch {
+            try {
+                // 短暂等待：让 TTS 播放队列排空、服务端完成本轮状态收尾
+                delay(TTS_RESUME_DELAY_MS)
+                if (!isAutoMode || !_isConnected.value) {
+                    _state.value = ConversationState.IDLE
+                    return@launch
+                }
+                // 延时期间若服务端又发来了新的 stt（用户抢话）或已被恢复，放弃本次
+                if (_state.value == ConversationState.LISTENING ||
+                    _state.value == ConversationState.PROCESSING
+                ) {
+                    Log.d(TAG, "已在新一轮对话中，跳过 TTS 恢复: $reason")
+                    return@launch
+                }
+                // 打断上一轮（幂等：手动路径每次点屏也是这么做的）
+                webSocketManager.sendAbort("tts_finished_$reason")
+                audioManager.stopRecording()
+                audioManager.stopPlaying()
+                _state.value = ConversationState.IDLE
+                // 复用同一套 startAutoConversation：设置 LISTENING + 开录 + listen/start
+                startAutoConversation()
+                Log.d(TAG, "TTS 后已恢复连续监听: $reason")
+            } finally {
+                resumeInFlight = false
+            }
+        }
     }
 
     fun sendTextMessage(text: String) {
